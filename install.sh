@@ -15,16 +15,21 @@
 #              installed plugin that differs from the repo copy, after moving
 #              it aside to <name>.bak.<timestamp> (.<name>.bak.<timestamp> for
 #              the plugin, so the Omarchy shell doesn't load the backup).
+#              A plugin-path symlink pointing outside this repo is removed
+#              (the link only, never its target).
 #   --enable   also run the follow-up commands: reload systemd, enable and
 #              start phone-monitor.service, and put the widget on the bar.
 #   --dry-run  print what would be done and change nothing.
 #
-# Symlinks that point elsewhere, and a symlinked plugin folder left by an
-# older install, are replaced without --force. The copied plugin is checked
+# CLI/unit symlinks that point elsewhere, and a plugin-path symlink into this
+# repo (left by an older install), are replaced without --force. Junk files
+# (editor swap files, *.pyc, ...) are not copied and don't count when deciding
+# "up to date"; a replaced plugin folder is always moved to a backup first,
+# junk included (see lib/plugin.sh). The copied plugin is checked
 # with `omarchy plugin validate`. (Unlike sync-plugin.sh, install.sh does not
 # check for a call in progress.)
 # HOME and PREFIX can be overridden, e.g. HOME=/tmp/fakehome ./install.sh
-# (see lib/plugin.sh for the OMARCHY_PHONE_VALIDATE / _STATUS test hooks).
+# (see lib/plugin.sh for the OMARCHY_PHONE_* test hooks).
 set -euo pipefail
 
 REPO=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
@@ -36,7 +41,7 @@ for arg in "$@"; do
     --force) FORCE=1 ;;
     --enable) enable=1 ;;
     --dry-run) DRY=1 ;;
-    -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "install.sh: unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -74,8 +79,21 @@ link() {
 install_plugin() {
   local dst=$PLUGIN_DST
   if [ -L "$dst" ]; then
-    echo "copy     $dst (replacing the symlink to $(readlink "$dst") from an older install)"
-    plugin_copy "$PLUGIN_SRC" "$dst"
+    local target
+    target=$(readlink -- "$dst")
+    case $(readlink -f -- "$dst" || true) in
+      "$REPO"/*)
+        echo "copy     $dst (replacing the symlink into this repo left by an older install)"
+        plugin_copy "$PLUGIN_SRC" "$dst" ;;
+      *)
+        if ! ((FORCE)); then
+          echo "refused  $dst is a symlink to $target, not into this repo" >&2
+          echo "         (use --force to remove the link - never its target - and install a copy)" >&2
+          return 1
+        fi
+        echo "copy     $dst (removing the symlink to $target; the target is left alone)"
+        plugin_copy "$PLUGIN_SRC" "$dst" ;;
+    esac
   elif [ ! -e "$dst" ]; then
     echo "copy     $dst"
     plugin_copy "$PLUGIN_SRC" "$dst"

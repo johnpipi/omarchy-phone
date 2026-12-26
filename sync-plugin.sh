@@ -12,13 +12,19 @@
 #   --from-live  live -> repo: the installed folder is copied into
 #                plugin/johnpipi.omarchy-phone (for when the widget was edited
 #                in place), then `git status --short plugin/` is shown.
-#   --force      run even while `phone status --json` shows a call.
-#   --dry-run    print what would be done and change nothing.
+#   --force      run even while `phone status --json` shows a call, and
+#                replace a destination symlink that points outside this repo
+#                (the link only, never its target).
+#   --dry-run    print what would be done and change nothing (a call in
+#                progress is reported, not treated as an error).
 #
 # Nothing is deleted without a backup: the folder being replaced is first
 # moved to .johnpipi.omarchy-phone.bak.<timestamp> beside it (in the plugins
 # folder, or in plugin/ in the repo; those are git-ignored). Nothing happens
-# if both sides are already identical. The copy must pass
+# if both sides are already identical apart from junk files (editor swap
+# files, *.pyc, .DS_Store, ...; see lib/plugin.sh), which are never copied.
+# --from-live refuses if git tracks a junk-named file under the plugin. Runs
+# under a lock, so two syncs/installs can't interleave. The copy must pass
 # `omarchy plugin validate`. HOME can be overridden for testing.
 set -euo pipefail
 
@@ -29,7 +35,7 @@ for arg in "$@"; do
     --from-live) from_live=1 ;;
     --force) FORCE=1 ;;
     --dry-run) DRY=1 ;;
-    -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "sync-plugin.sh: unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -56,7 +62,33 @@ if plugin_same "$src" "$dst"; then
   exit 0
 fi
 
-plugin_call_guard || exit 1
+if [ -L "$dst" ]; then
+  case $(readlink -f -- "$dst" || true) in
+    "$REPO"/*) ;;
+    *) if ! ((FORCE)); then
+         echo "refused  $dst is a symlink to $(readlink -- "$dst"), not into this repo" >&2
+         echo "         (use --force to remove the link - never its target - and copy)" >&2
+         exit 1
+       fi ;;
+  esac
+fi
+
+# --from-live leaves junk-named files out of the copy (*.pyc, *~, .*.swp, ...).
+# If git tracks such a file under the plugin folder, the copy would silently
+# drop it from the repo, so refuse instead.
+if ((from_live)) && command -v git >/dev/null && git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1; then
+  tracked_junk=$(git -C "$REPO" ls-files -z -- "plugin/$PLUGIN_ID" | python3 -I "$PLUGIN_TOOL" match-junk) || {
+    echo "error    could not check tracked files under plugin/$PLUGIN_ID" >&2; exit 1; }
+  if [ -n "$tracked_junk" ]; then
+    echo "refused  git tracks files under plugin/$PLUGIN_ID whose names a copy leaves out" >&2
+    echo "         (editor/bytecode junk patterns); --from-live would drop them from the repo:" >&2
+    printf '%s\n' "$tracked_junk" | sed 's/^/           /' >&2
+    echo "         Rename them, or remove them from git, first." >&2
+    exit 1
+  fi
+fi
+
+plugin_call_guard "syncing" || exit 1
 
 if [ -e "$dst" ] && [ ! -L "$dst" ]; then
   echo "sync     $lsrc -> $ldst; differences ($lsrc vs $ldst):"
@@ -73,4 +105,12 @@ if ((from_live)) && command -v git >/dev/null && git -C "$REPO" rev-parse --git-
   echo
   echo "git status --short plugin/:"
   git -C "$REPO" status --short plugin/
+  # Files git ignores never show up above. Junk is not copied, but list
+  # whatever ignored files are present so nothing sits there unnoticed.
+  ignored=$(git -C "$REPO" status --short --ignored plugin/ | grep '^!!' || true)
+  if [ -n "$ignored" ]; then
+    echo
+    echo "ignored by git under plugin/ (not committed; backups are expected):"
+    printf '%s\n' "$ignored"
+  fi
 fi

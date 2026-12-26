@@ -25,3 +25,4 @@ Thumbs.db
 # sync-plugin.sh --from-live backups and staging copies
 /plugin/.*.bak.*
 /plugin/.*.new.*
+/plugin/.*.lock

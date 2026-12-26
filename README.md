@@ -93,7 +93,40 @@ If something already exists at one of those paths:
     `--force` the folder is moved to `.johnpipi.omarchy-phone.bak.<timestamp>`
     and replaced. The leading dot stops the Omarchy shell from loading the
     backup as a second copy of the plugin.
-  - a symlink left by an older install: replaced by a copy.
+  - a symlink into this repository (left by an older install): replaced by a
+    copy.
+  - a symlink pointing anywhere else: refused. With `--force` the link
+    itself is removed (never what it points to; the message names the
+    target) and a copy is installed.
+
+Junk files are not copied, in either direction, and don't make the folders
+"differ" when deciding whether there is anything to do. That way a file open
+in an editor in the installed folder doesn't make `install.sh` refuse.
+
+- Junk means *files* matched by name: `*.pyc`, `*.pyo`, editor files
+  (`*.swp`, `*.swo`, `*~`), `.DS_Store`, and dot-prefixed `.*.bak.*` /
+  `.*.new.*`.
+- Folders are never skipped because of their name. The one exception is a
+  `__pycache__` folder that holds only `*.pyc` / `*.pyo` files.
+- Empty folders count.
+
+Junk is never lost: a folder that gets replaced is always moved to a backup
+first, junk included.
+
+The copy is staged in a hidden `.johnpipi.omarchy-phone.new.<pid>` folder
+beside the target, validated, then swapped in. The backup path is printed
+before the old folder is moved.
+
+- **Locking:** copying and swapping happen under a lock
+  (`.johnpipi.omarchy-phone.lock` beside the folder), so a second install,
+  sync or uninstall started at the same time stops at once with a message.
+- **Interruption:** Ctrl-C, `kill` or a closed terminal removes the staging
+  folder. If the interruption lands between moving the old folder aside and
+  moving the new one in, the old folder is put back. If moving the new copy
+  in fails, the old folder is moved back and the script says so.
+- **Leftovers:** only `kill -9` or a crash can leave a staging folder
+  behind. The next install or sync removes it, if it has the exact
+  `.johnpipi.omarchy-phone.new.<digits>` name and is more than an hour old.
 
 `--dry-run` shows what would happen without changing anything.
 
@@ -115,10 +148,16 @@ install with a different `PREFIX`, adjust both.
 
 `install.sh` honours `HOME` and `PREFIX` (default `$HOME/.local`), so you can
 try it against a scratch directory: `HOME=$(mktemp -d) ./install.sh` (`sync-plugin.sh` and
-`uninstall.sh` honour them too). Two more variables exist for testing:
-`OMARCHY_PHONE_VALIDATE` (the validator command, or `skip`) and
-`OMARCHY_PHONE_STATUS` (the command used to check for a call in progress, or
-`skip`). See `lib/plugin.sh`.
+`uninstall.sh` honour them too). More variables exist for testing; see
+`lib/plugin.sh`:
+
+- `OMARCHY_PHONE_VALIDATE`: the validator, as a shell command line run with
+  `bash -c` (the folder is appended), or `skip`.
+- `OMARCHY_PHONE_STATUS`: the command that prints `phone status --json`,
+  also run with `bash -c`, or `skip`.
+- `OMARCHY_PHONE_STAMP`: the timestamp used in backup names.
+
+Quote paths containing spaces inside the two command lines.
 
 ## Uninstall
 
@@ -129,11 +168,23 @@ try it against a scratch directory: `HOME=$(mktemp -d) ./install.sh` (`sync-plug
 
 - the `phone` and unit symlinks, but only if they point into this
   repository. Anything else at those paths is reported and left in place.
-- the installed plugin folder, but only if it is identical to the repo copy.
-  If it differs (for example, it was edited in place) it is left alone and
-  the differences are listed. With `--force` it is moved to
-  `.johnpipi.omarchy-phone.bak.<timestamp>` in the plugins folder instead of
-  being removed. (`./sync-plugin.sh --from-live` keeps the edits instead.)
+- the installed plugin folder. Nothing is deleted unless it is proven
+  identical to the repo copy:
+  - **exactly identical** (every file and folder, nothing ignored): deleted.
+  - **identical apart from junk files** (for example vim's
+    `.PhonePanel.qml.swp` recovery file, or `PhonePanel.qml~`): moved to
+    `.johnpipi.omarchy-phone.bak.<timestamp>` in the plugins folder, and the
+    extra files are listed.
+  - **anything else** (edited in place, extra folders, or a part that can't
+    be read): left alone, with the differences listed. With `--force` it is
+    moved to the backup name instead. `./sync-plugin.sh --from-live` keeps
+    the edits instead.
+
+If the `phone` link or the plugin would be removed while `phone status --json`
+shows a call, `uninstall.sh` removes nothing and exits 1. The widget's buttons
+run `phone`, and removing the plugin unloads the widget mid-call. `--force`
+overrides this, and `--dry-run` only reports it. Uninstall also takes the
+lock, so it can't run in the middle of an install or sync.
 
 While the real service is still enabled, `uninstall.sh` keeps the unit link,
 because systemd can't disable a unit whose file is gone. It prints the
@@ -171,8 +222,15 @@ Either direction:
   `.johnpipi.omarchy-phone.bak.<timestamp>` beside it before copying. Backups
   on the repo side, under `plugin/`, are git-ignored.
 - validates the result.
-- refuses to run while `phone status --json` shows a call, because reloading
-  the widget mid-call would interrupt it. `--force` overrides this.
+- refuses to run while `phone status --json` shows a call, because it
+  reloads the widget mid-call. The call itself isn't affected, but the
+  panel's view of it starts over. `--force` overrides this. With
+  `--dry-run` it only reports that a real run would refuse, and exits 0.
+- with `--from-live`, also lists the files git ignores under `plugin/`
+  (normally just the backups) so nothing lands there unnoticed. It refuses,
+  naming the files, if git tracks a file under the plugin folder whose name
+  matches a junk pattern, because the copy would silently drop it from the
+  repo.
 
 To validate the repo copy directly:
 `omarchy plugin validate plugin/johnpipi.omarchy-phone`.

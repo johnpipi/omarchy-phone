@@ -1,0 +1,14 @@
+[Unit]
+Description=Phone call monitor (incoming-call notifications via PipeWire Bluetooth telephony)
+# Needs the Omarchy shell's notification daemon: run with the graphical session.
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/phone monitor
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

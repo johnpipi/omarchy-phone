@@ -1,0 +1,76 @@
+#!/bin/bash
+# Stub of the `phone` CLI for testing the johnpipi.omarchy-phone widget. Never touches
+# Bluetooth or telephony: every invocation only logs its argv.
+#   PHONE_STUB_SCENARIO  watch sequence: idle, nophone, down, incoming, active, markup, garbage, exit
+#   PHONE_STUB_FAIL      set: dial/answer/hangup/tones fail with a stderr line
+dir=$(dirname "$(readlink -f "$0")")
+log=$dir/argv.log
+favs=${PHONE_STUB_FAVS:-$dir/favorites.json}
+scenario=${PHONE_STUB_SCENARIO:-idle}
+
+{ printf '%s' "$(date +%T.%N | cut -c1-12)"; for a in "$@"; do printf ' [%s]' "$a"; done; printf '\n'; } >>"$log"
+
+phones='[{"path":"/org/pipewire/Telephony/ag1","address":"AA:BB:CC:DD:EE:FF","transport_state":"idle"}]'
+idle="{\"service\":true,\"phones\":$phones,\"calls\":[]}"
+nophone='{"service":true,"phones":[],"calls":[]}'
+down='{"service":false,"phones":[],"calls":[]}'
+incoming="{\"service\":true,\"phones\":$phones,\"calls\":[{\"path\":\"/org/pipewire/Telephony/ag1/call1\",\"phone\":\"/org/pipewire/Telephony/ag1\",\"state\":\"incoming\",\"number\":\"+18015550100\",\"name\":\"Mom\"}]}"
+active="{\"service\":true,\"phones\":$phones,\"calls\":[{\"path\":\"/org/pipewire/Telephony/ag1/call1\",\"phone\":\"/org/pipewire/Telephony/ag1\",\"state\":\"active\",\"number\":\"+18015550100\",\"name\":\"Mom\"}]}"
+markup="{\"service\":true,\"phones\":$phones,\"calls\":[{\"path\":\"/x\",\"phone\":\"/x\",\"state\":\"incoming\",\"number\":\"<img src=x>\",\"name\":\"<b>Evil</b> <img src=https://example.invalid/t>\"}]}"
+
+case $1 in
+  watch)
+    case $scenario in
+      idle) echo "$idle" ;;
+      nophone) echo "$nophone" ;;
+      down) echo "$down" ;;
+      incoming) echo "$incoming" ;;
+      active) echo "$active" ;;
+      markup) echo "$markup" ;;
+      garbage) echo "not json {"; echo '[1,2]'; echo '{"service":"yes","phones":7,"calls":[{"state":"bogus"}]}'; echo "$idle"; echo "{broken" ;;
+      exit) echo "$idle"; exit 3 ;;
+      activeheld) echo "{\"service\":true,\"phones\":$phones,\"calls\":[{\"path\":\"/org/pipewire/Telephony/ag1/callA\",\"phone\":\"/p\",\"state\":\"active\",\"number\":\"+18015550100\",\"name\":\"Mom\"},{\"path\":\"/org/pipewire/Telephony/ag1/callB\",\"phone\":\"/p\",\"state\":\"held\",\"number\":\"+18015550199\",\"name\":\"Work\"}]}" ;;
+      xtoy) echo "{\"service\":true,\"phones\":$phones,\"calls\":[{\"path\":\"/org/pipewire/Telephony/ag1/callX\",\"phone\":\"/p\",\"state\":\"incoming\",\"number\":\"+18015550111\",\"name\":\"X\"}]}"
+        sleep "${PHONE_STUB_SWITCH:-3}"
+        echo "{\"service\":true,\"phones\":$phones,\"calls\":[{\"path\":\"/org/pipewire/Telephony/ag1/callY\",\"phone\":\"/p\",\"state\":\"incoming\",\"number\":\"+18015550122\",\"name\":\"Y\"}]}" ;;
+      held) echo "{\"service\":true,\"phones\":$phones,\"calls\":[{\"path\":\"/org/pipewire/Telephony/ag1/callB\",\"phone\":\"/p\",\"state\":\"held\",\"number\":\"+18015550199\",\"name\":\"Work\"}]}" ;;
+      emptynum) echo "{\"service\":true,\"phones\":$phones,\"calls\":[{\"path\":\"/org/pipewire/Telephony/ag1/callE\",\"phone\":\"/p\",\"state\":\"incoming\",\"number\":\"\",\"name\":\"\"}]}"
+        sleep 1
+        echo "{\"service\":true,\"phones\":$phones,\"calls\":[{\"path\":\"/org/pipewire/Telephony/ag1/callE\",\"phone\":\"/p\",\"state\":\"incoming\",\"number\":\"+18015550177\",\"name\":\"Late ID\"}]}" ;;
+      heldwaiting) echo "{\"service\":true,\"phones\":$phones,\"calls\":[{\"path\":\"/org/pipewire/Telephony/ag1/callB\",\"phone\":\"/p\",\"state\":\"held\",\"number\":\"+18015550199\",\"name\":\"Work\"},{\"path\":\"/org/pipewire/Telephony/ag1/callW\",\"phone\":\"/p\",\"state\":\"waiting\",\"number\":\"+18015550142\",\"name\":\"\"}]}" ;;
+      activenonum) echo "{\"service\":true,\"phones\":$phones,\"calls\":[{\"path\":\"/org/pipewire/Telephony/ag1/callN\",\"phone\":\"/p\",\"state\":\"active\",\"number\":\"\",\"name\":\"\"}]}" ;;
+      lateincoming) echo "$idle"; sleep "${PHONE_STUB_SWITCH:-3}"; echo "$incoming" ;;
+      waiting) echo "{\"service\":true,\"phones\":$phones,\"calls\":[{\"path\":\"/c1\",\"phone\":\"/p\",\"state\":\"active\",\"number\":\"+18015550100\",\"name\":\"Mom\"},{\"path\":\"/c2\",\"phone\":\"/p\",\"state\":\"waiting\",\"number\":\"+18015550142\",\"name\":\"\"}]}" ;;
+    esac
+    exec sleep 3600 ;;
+  status)
+    echo "$idle" ;;
+  favorites)
+    if [[ -n ${PHONE_STUB_FAVFAIL:-} ]]; then echo "stub: favorites file is unreadable" >&2; exit 4; fi
+    if [[ -n ${PHONE_STUB_FAVHANG:-} ]]; then exec sleep 3600; fi
+    case ${2:-} in
+      --json) if [[ -f $favs ]]; then cat "$favs"; else echo '[]'; fi ;;
+      add)
+        [[ ${3:-} == -- ]] || { echo "stub: expected --" >&2; exit 2; }
+        if [[ -n ${PHONE_STUB_FAIL:-} ]]; then echo "stub: favorites add failed" >&2; exit 1; fi
+        [[ -n ${PHONE_STUB_FAVSLOW:-} ]] && sleep "$PHONE_STUB_FAVSLOW"
+        python3 -I -c 'import json,sys; f=sys.argv[1]
+try: d=json.load(open(f))
+except Exception: d=[]
+d.append({"name":sys.argv[2],"number":sys.argv[3]}); json.dump(d,open(f,"w"))' "$favs" "$4" "$5" ;;
+      remove)
+        [[ ${3:-} == -- ]] || { echo "stub: expected --" >&2; exit 2; }
+        python3 -I -c 'import json,sys; f=sys.argv[1]
+d=json.load(open(f)); n=[x for x in d if x.get("name")!=sys.argv[2]]
+json.dump(n,open(f,"w")); sys.exit(0 if len(n)<len(d) else 1)' "$favs" "$4" || { echo "stub: no favorite named $4" >&2; exit 1; } ;;
+      *) echo "stub: bad favorites usage" >&2; exit 2 ;;
+    esac ;;
+  dial|answer|hangup|tones|decline)
+    [[ -n ${PHONE_STUB_SLOW:-} ]] && sleep "$PHONE_STUB_SLOW"
+    [[ $1 == dial && -n ${PHONE_STUB_DIALSLOW:-} ]] && sleep "$PHONE_STUB_DIALSLOW"
+    if [[ $1 == dial && -n ${PHONE_STUB_DIALFAIL:-} ]]; then echo "stub: dial failed: call ended" >&2; exit 1; fi
+    if [[ -n ${PHONE_STUB_FAIL:-} ]]; then echo "stub: $1 failed: no active call" >&2; exit 1; fi
+    exit 0 ;;
+  *)
+    echo "stub: unknown command $1" >&2; exit 2 ;;
+esac

@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Test scratch (the suites use mktemp -d outside the repo; these are just in case)
+/tests/tmp/
+/tests/**/work/
+/tests/**/shots/
+*.log
+*.err
+*.out
+
+# Editors / OS
+*~
+*.swp
+*.swo
+.*.sw?
+\#*\#
+.\#*
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

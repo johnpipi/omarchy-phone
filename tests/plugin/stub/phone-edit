@@ -1,0 +1,3 @@
+#!/bin/bash
+d=$(dirname "$(readlink -f "$0")")
+PHONE_STUB_FAVS="$d/edit.json" PHONE_STUB_SCENARIO=idle exec "$d/phone" "$@"

@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "johnpipi.omarchy-phone",
+  "name": "Omarchy Phone",
+  "version": "1.0.0",
+  "author": "johnpipi",
+  "description": "Dial pad, favorites and call controls for a phone connected over Bluetooth, driven by the phone command",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Phone",
+    "description": "Place, answer and hang up calls on a Bluetooth-connected phone",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

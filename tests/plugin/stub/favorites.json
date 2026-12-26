@@ -1,0 +1,7 @@
+[
+  {"name": "Mom", "number": "+18015550100"},
+  {"name": "Work", "number": "+1 (801) 555-0199"},
+  {"name": "Evil semicolon", "number": "1; touch /tmp/x"},
+  {"name": "<b>Markup</b> <img src=https://example.invalid/t>", "number": "<img src=x>"},
+  {"name": 42, "number": ["x"]}
+]

@@ -1,0 +1,3 @@
+#!/bin/bash
+d=$(dirname "$(readlink -f "$0")")
+PHONE_STUB_SCENARIO=xtoy PHONE_STUB_SWITCH=1 PHONE_STUB_FAVSLOW=2 PHONE_STUB_FAVS="$d/xtoy.json" exec "$d/phone" "$@"

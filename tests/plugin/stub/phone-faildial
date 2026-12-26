@@ -1,0 +1,3 @@
+#!/bin/bash
+d=$(dirname "$(readlink -f "$0")")
+PHONE_STUB_FAIL=1 PHONE_STUB_SCENARIO=idle exec "$d/phone" "$@"

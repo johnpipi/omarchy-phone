@@ -1,0 +1,383 @@
+# omarchy-phone
+
+Make and take calls on your phone from an Omarchy (Hyprland) desktop. The phone
+stays in your pocket; the computer acts as a Bluetooth hands-free headset
+(HFP), so call audio goes through the computer's speakers and microphone.
+
+It has three parts:
+
+- `bin/phone`: a command-line tool to dial, answer, decline and hang up, send
+  keypad tones, show status, and keep a list of favorites. With no arguments
+  it opens an interactive picker.
+- `systemd/phone-monitor.service`: a user service that runs `phone monitor`.
+  When a call comes in it shows an Omarchy notification with Ignore / Answer /
+  Decline buttons, and a "Missed call" notification if you don't pick up.
+- `plugin/johnpipi.omarchy-phone/`: an Omarchy bar widget. It shows a phone
+  icon that changes with the call state. Clicking it opens a dial pad with
+  your favorites and call controls. The widget does everything by running the
+  `phone` command.
+
+All the telephony is done by PipeWire's built-in Bluetooth telephony service
+(`org.pipewire.Telephony` on the session bus). This project only talks to that
+service; it has no Bluetooth code of its own.
+
+## Requirements
+
+- Omarchy on Hyprland, with the Omarchy shell (bar, notifications,
+  `omarchy-notification-send`).
+- PipeWire 1.6 or newer, with WirePlumber providing the
+  `org.pipewire.Telephony` D-Bus service (its Bluetooth HFP telephony
+  support). You can check that the service is there with:
+
+      busctl --user introspect org.pipewire.Telephony /org/pipewire/Telephony
+
+- BlueZ, with a working Bluetooth adapter.
+- `python-dbus` and `python-gobject` (the `phone` script is Python 3).
+- `gum`, for the interactive picker only.
+
+Developed with PipeWire 1.6.12, WirePlumber 0.5.19 and BlueZ 5.88 on Arch
+Linux / Omarchy.
+
+## Pairing the phone
+
+Pair once, then connect whenever you want to use it (most phones reconnect
+on their own afterwards).
+
+1. On the phone, open the Bluetooth settings so it is discoverable.
+2. On the computer:
+
+       bluetoothctl
+       power on
+       scan on                        # wait for the phone to show up
+       pair AA:BB:CC:DD:EE:FF         # your phone's address
+       trust AA:BB:CC:DD:EE:FF
+       connect AA:BB:CC:DD:EE:FF
+       quit
+
+   (Or use Omarchy's Bluetooth menu.)
+3. Confirm the pairing code on both sides.
+4. Check it:
+
+       phone status
+
+   should print `Phone AA:BB:CC:DD:EE:FF ...` and exit 0. If it says no phone
+   is connected, reconnect with `bluetoothctl connect <address>`.
+
+## Install
+
+From a clone of this repository:
+
+    ./install.sh
+
+This creates three symlinks into the repository, so a `git pull` updates the
+installed copy (restart `phone-monitor.service` afterwards so the running
+monitor picks up the new script):
+
+| repository file                    | linked as                                              |
+|------------------------------------|--------------------------------------------------------|
+| `bin/phone`                        | `~/.local/bin/phone`                                   |
+| `systemd/phone-monitor.service`    | `~/.config/systemd/user/phone-monitor.service`         |
+| `plugin/johnpipi.omarchy-phone/`   | `~/.config/omarchy/plugins/johnpipi.omarchy-phone`     |
+
+If one of those paths already exists and isn't a symlink, `install.sh` leaves
+it alone and exits non-zero. With `--force` it moves the existing file aside to
+`<name>.bak.<timestamp>` first. A plugin folder backup is named
+`.johnpipi.omarchy-phone.bak.<timestamp>`: the leading dot stops the Omarchy
+shell from loading it as a second copy of the plugin. Existing symlinks are
+replaced without `--force`. `--dry-run` shows what would happen.
+
+Then run the follow-up steps it prints, or rerun with `--enable` to run them
+for you:
+
+    systemctl --user daemon-reload
+    systemctl --user enable --now phone-monitor.service
+    omarchy bar put johnpipi.omarchy-phone --section right
+
+and, if you want a key to open the dial pad, add this line to
+`~/.config/hypr/bindings.lua`:
+
+    o.bind("SUPER + ALT + P", "Phone", { panel = "johnpipi.omarchy-phone" })
+
+`~/.local/bin` must be on your `PATH` (it is on Omarchy), because the widget
+runs `phone` from `PATH`. The service unit runs `%h/.local/bin/phone`. If you
+install with a different `PREFIX`, adjust both.
+
+`install.sh` honours `HOME` and `PREFIX` (default `$HOME/.local`), so you can
+try it against a scratch directory: `HOME=$(mktemp -d) ./install.sh`.
+
+Notes on the symlinked plugin folder:
+
+- The shell's live-reload watcher (`inotifywait -r` on the plugins folder)
+  doesn't follow symlinks, so editing files under `plugin/` may not reload
+  the widget by itself. Restart the shell to be sure the change is picked
+  up.
+- `omarchy plugin validate` refuses symlinks. Validate the repository folder
+  instead: `omarchy plugin validate plugin/johnpipi.omarchy-phone`.
+
+## Uninstall
+
+    systemctl --user disable --now phone-monitor.service
+    ./uninstall.sh
+
+`uninstall.sh` removes only the symlinks that point into this repository.
+Anything else at those paths is reported and left in place. While the real
+service is still enabled it keeps the unit link, because systemd can't disable
+a unit whose file is gone. It prints the remaining manual steps:
+
+- Remove the `johnpipi.omarchy-phone` entry from `.bar.layout` in
+  `~/.config/omarchy/shell.json`, or from the bar settings.
+- Delete the keybinding line, if you added it.
+
+Your favorites, contacts and call history are kept.
+
+## The `phone` command
+
+    phone                         interactive picker (gum): favorites, recents, contacts;
+                                  type a number or a name and press Enter
+    phone dial <number|name>      dial a number, or a favorite/contact by (part of) its name
+    phone answer                  answer the ringing call; with a call waiting, puts the
+                                  current call on hold and answers the new one
+    phone decline                 reject the ringing (or waiting) call only; never touches
+                                  a call you are on
+    phone hangup                  end the current call: active > dialing > alerting > held.
+                                  If the only call is ringing, declines it. Refuses when a
+                                  held call and a waiting call are both present (answer or
+                                  decline the waiting call first)
+    phone hangup --all            end every call
+    phone tones <digits>          send keypad tones (0-9 * #) during a call, e.g. for menus
+    phone status [--json]         connected phone(s) and calls. Exit 0 if a phone is
+                                  connected, 1 if not. --json always exits 0 when the
+                                  session bus is reachable
+    phone watch [--json]          print the status now and again on every change;
+                                  --json prints one JSON object per line (used by the widget)
+    phone monitor                 incoming-call notifications (what the service runs)
+    phone favorites [--json]      list favorites
+    phone favorites add <name> <number>
+    phone favorites remove <name>
+
+`answer`, `decline` and `hangup` also take:
+
+- `--call PATH`: act on that call object only.
+- `--expect-number=NUMBER`: with `--call`, refuse unless that call is still
+  from that number. For `answer` and `decline`, it must also still be
+  ringing. Use the `=` form; an empty value means a withheld number. The
+  notification buttons and the widget use this so a stale button can't act on
+  a different call.
+- `--notify-errors`: also report a failure as a desktop notification.
+
+Use `--` before arguments that start with a dash, e.g.
+`phone favorites add -- "-Work-" 8015550100`.
+
+Full `phone --help` output:
+
+    usage: phone [-h] COMMAND ...
+
+    Place and answer phone calls over Bluetooth (PipeWire telephony).
+
+    positional arguments:
+      COMMAND
+        dial       dial a number, contact or favorite name
+        answer     answer the ringing call (waiting: hold current and answer)
+        decline    reject the ringing call only
+        hangup     end the current call (active > dialing > alerting > held);
+                   declines if the only call is ringing
+        tones      send DTMF tones (phone menus)
+        status     show connected phones and calls
+        watch      print status now and on every change (long-running)
+        monitor    incoming-call notifications (long-running)
+        favorites  list/add/remove quick-dial favorites
+
+    options:
+      -h, --help   show this help message and exit
+
+    With no command, starts the interactive picker (uses gum).
+
+    Favorites: ~/.config/phone/favorites.tsv (name<TAB>number, file order).
+    Contacts:  ~/.config/phone/contacts.vcf (vCard, e.g. iCloud export) and/or
+               ~/.config/phone/contacts.tsv (name<TAB>number per line).
+    Recents:   ~/.local/state/phone/recents.tsv
+
+    Environment: PHONE_BUS_NAME, PHONE_ROOT_PATH, PHONE_CONFIG_DIR,
+                 PHONE_STATE_DIR, PHONE_NOTIFY_CMD (replaces omarchy-notification-send),
+                 PHONE_DISMISS_CMD (replaces omarchy-notification-dismiss).
+
+    'status' exits 0 when a phone is connected, 1 otherwise ('status --json'
+    always exits 0 if the session bus is reachable).
+
+(`phone --help` prints the real paths for your home directory.)
+
+## The bar widget
+
+The icon shows the state:
+
+| icon              | meaning                                                   |
+|-------------------|-----------------------------------------------------------|
+| phone, crossed    | no phone connected, or the telephony service isn't running |
+| phone             | connected, idle (click to dial)                           |
+| ringing phone     | incoming call (the caller is shown next to the icon)      |
+| outgoing phone    | dialing / ringing at the other end                        |
+| phone in talk     | on a call (the other party is shown next to the icon)     |
+| paused phone      | call on hold                                              |
+
+The tooltip spells out the same state. In the panel, North American numbers
+are shown grouped, e.g. `(801) 555-0100`; what is stored and dialed is
+unchanged.
+
+Clicking the icon opens the panel:
+
+- **Idle:** a dial pad, a Call button, a delete key and your favorites. Click
+  a favorite to call it.
+- **Incoming call:** the caller, with Answer and Decline.
+- **On a call:** the other party, the call state and Hang up. The pad sends
+  keypad tones (once the call is connected; not while on hold). If a second
+  call is waiting while another is on hold, Hang up is disabled until you
+  answer or decline the waiting call.
+- **No phone / service down:** an explanation instead of the pad.
+
+Keyboard, while the panel is open:
+
+- digits on the top row or the numeric keypad, `*`, `#` and `+` type the
+  number (or send tones during a call). The keypad works with Num Lock off
+  too.
+- Backspace or Delete removes the last digit.
+- Enter calls the typed number. While a call is ringing and nothing is typed,
+  Enter answers it (ignored for the first second, so a keypress already in
+  progress doesn't pick up by accident).
+- Esc closes the panel, or cancels a pending favorite removal.
+- While the add-favorite form has focus, keys go to its text fields instead.
+
+Favorites:
+
+- **Add:** click the star-plus button at the top of the panel. It is there
+  whenever no call is ringing or in progress, even with no phone connected.
+  A form opens with a Name field and a Number field; the Number field starts
+  with whatever is on the dial pad. The number can be typed loosely (spaces,
+  dashes, parentheses, a leading `+`). Tab moves between the fields, Enter
+  or Save adds the favorite, and Esc or the close button cancels. A number
+  that is already a favorite is refused, with the favorite's name shown. A
+  name that already exists asks whether to replace it (click Replace).
+- **Remove:** click the remove button on a favorite twice (the first click
+  arms it; it disarms after four seconds, or with Esc).
+- The panel shows up to 20 favorites, in file order. They are the same list
+  as `phone favorites`, so you can also edit them from the command line or
+  in the file.
+
+There is no settings page. The widget runs one `phone watch --json` process
+per bar (one per monitor).
+
+## Notifications
+
+`phone monitor` (the service) sends notifications through Omarchy's own
+`omarchy-notification-send`, so they look like every other Omarchy
+notification.
+
+- **Incoming call:** "Incoming call" with the caller's name (from favorites
+  or contacts) or number. It has three buttons:
+  - **Ignore:** dismisses the card and lets the phone keep ringing.
+  - **Answer:** answers on the computer.
+  - **Decline:** rejects the call.
+
+  Clicking the card body does the same as Ignore. The card shows even with
+  Do Not Disturb on or a fullscreen window, because it is sent as an Omarchy
+  action notification. It stays up until the call is answered, declined or
+  ends, and then it disappears. If caller ID arrives a moment after the call
+  starts, the card is updated in place. A second call while you're on one
+  shows "Call waiting"; Answer then puts the current call on hold.
+- **Missed call:** if a call stops ringing without being answered (on the
+  computer or on the phone) and you didn't decline it, a normal "Missed
+  call" notification is left behind. It follows your Do Not Disturb setting.
+- **Errors:** if a button's action fails (for example the call already
+  ended), you get a short error notification.
+
+Caller names and numbers are shown as plain text: markup and option-like text
+in them are neutralised.
+
+## Where data lives
+
+- `~/.config/phone/favorites.tsv`: favorites, one `name<TAB>number` per line,
+  in display order. Written atomically and under a lock, mode 0600.
+- `~/.config/phone/contacts.vcf`: optional contacts for name lookup and
+  dialing by name, as a vCard file (for example an iCloud export).
+- `~/.config/phone/contacts.tsv`: optional contacts as `name<TAB>number` lines.
+- `~/.local/state/phone/recents.tsv`: the last 50 numbers called or
+  answered, for the interactive picker.
+- `~/.local/state/phone/declined.tsv`: calls you declined in the last ten
+  minutes, so a declined call isn't reported as missed.
+
+Nothing is sent anywhere. Contacts are never read from the phone.
+
+## Environment overrides
+
+| variable            | default                          | purpose                                                    |
+|---------------------|----------------------------------|------------------------------------------------------------|
+| `PHONE_BUS_NAME`    | `org.pipewire.Telephony`         | D-Bus name of the telephony service                        |
+| `PHONE_ROOT_PATH`   | the bus name with `.` -> `/`     | the service's root object path (`/org/pipewire/Telephony`) |
+| `PHONE_CONFIG_DIR`  | `~/.config/phone`                | favorites and contacts                                     |
+| `PHONE_STATE_DIR`   | `~/.local/state/phone`           | recents and declined records                               |
+| `PHONE_NOTIFY_CMD`  | `omarchy-notification-send`      | notification command (split like a shell command line)     |
+| `PHONE_DISMISS_CMD` | `omarchy-notification-dismiss`   | command used to remove a notification card                 |
+
+The tests use these to run everything against a mock service and a stub
+notifier.
+
+## Running the tests
+
+    tests/run.sh              # all CLI suites
+    tests/run.sh integration  # one or more named suites (see the table below)
+    tests/run.sh --plugin     # also the bar-widget harness (see below)
+
+Needs `python3`, `python-dbus`, `python-gobject` and `dbus-run-session`. The
+`pty` suite also needs `gum`. The `injection` suite uses the real
+`omarchy-notification-send`, with a fake `busctl` in front of it, and
+reports a skip if that command isn't installed; `pty` likewise skips
+without `gum`.
+
+The CLI suites never touch Bluetooth, the real telephony service or your
+notifications. They start a mock telephony service
+(`tests/mock_telephony.py`) on a private session bus via `dbus-run-session`,
+replace the notifier with a stub that logs its arguments, and keep all state
+in a temporary directory that is deleted afterwards. The script under test is
+`bin/phone`; set `PHONE_BIN` to test another copy. A full run takes about
+four minutes, mostly spent waiting on real timeouts (D-Bus call timeouts,
+the watcher's retry back-off). `run.sh` prints a per-suite summary and exits
+non-zero if any suite fails.
+
+| suite         | covers                                                                       |
+|---------------|------------------------------------------------------------------------------|
+| `units`       | number normalising/matching, vCard/TSV parsing, contact lookup, recents       |
+| `injection`   | hostile caller names/numbers through the real notification command           |
+| `favorites`   | add/remove/list, `--`, name cleaning, locking, file modes, read-only dirs     |
+| `integration` | every command against the mock: dial, answer, decline, hangup, waiting/held, status/watch JSON, service loss and hangs, the monitor's notifications and buttons |
+| `integration-reuse` | the same, with call ids reused the way PipeWire does (lowest free id) |
+| `regressions` | reused call paths, late caller ID, monitor restart mid-ring, held + waiting   |
+| `pty`         | the interactive picker, driven through a pseudo-terminal                     |
+
+`tests/plugin/` holds the widget harness, which loads the real widget against
+a stub `phone`. It opens a **visible** floating window in your running
+Hyprland session (it is not headless) and needs `quickshell` and the Omarchy
+shell QML kit under `/usr/share/omarchy/shell` (`$OMARCHY_PATH/shell`). It
+prints what it observed and saves screenshots for a person to look at; it
+doesn't assert much on its own. See `tests/plugin/README.md`.
+
+## Status and known limits
+
+- Developed and tested against one iPhone. It should work with any phone
+  that supports the Bluetooth Hands-Free Profile, Android included, because
+  PipeWire speaks standard HFP. It hasn't been tried with an Android phone.
+- One outgoing and one incoming call have been placed through it on real
+  hardware (an iPhone): dialing, the incoming-call
+  notification, answering and hanging up went through, and PipeWire linked
+  the call audio to the default speakers and microphone on its own.
+  Everything else (declining, call waiting, hold, tones, error paths) has
+  been tested only against the mock service.
+- Call waiting and hold are unverified on real hardware. That includes
+  answering a waiting call (HoldAndAnswer) and declining a waiting call
+  while you stay on the first one. Their behaviour depends on the phone and
+  network.
+- One phone at a time. With several connected, dialing uses the first one
+  the service lists.
+- Favorites are local to the computer. The phone's own favorites and
+  contacts are not synced; contacts come only from the optional files above.
+- The bar runs one `phone watch` process per monitor.
+- Call audio routing (speakers/microphone) is whatever PipeWire picks for
+  the Bluetooth HFP device. This tool doesn't change audio settings.

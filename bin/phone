@@ -1,0 +1,1952 @@
+#!/usr/bin/python3
+"""phone - place and answer phone calls from the desktop over Bluetooth HFP.
+
+Talks to PipeWire's native Bluetooth telephony service
+(org.pipewire.Telephony on the session bus).
+"""
+
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+import re
+import select
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+import traceback
+
+import dbus
+
+# --------------------------------------------------------------------------
+# Configuration
+
+BUS_NAME = os.environ.get("PHONE_BUS_NAME") or "org.pipewire.Telephony"
+ROOT_PATH = os.environ.get("PHONE_ROOT_PATH") or (
+    "/" + re.sub(r"[^A-Za-z0-9_/]", "_", BUS_NAME.replace(".", "/"))
+)
+CONFIG_DIR = os.environ.get("PHONE_CONFIG_DIR") or os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "phone"
+)
+STATE_DIR = os.environ.get("PHONE_STATE_DIR") or os.path.join(
+    os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "phone"
+)
+
+IF_AG = "org.pipewire.Telephony.AudioGateway1"
+IF_TRANSPORT = "org.pipewire.Telephony.AudioGatewayTransport1"
+IF_CALL = "org.pipewire.Telephony.Call1"
+IF_OM = "org.freedesktop.DBus.ObjectManager"
+IF_PROPS = "org.freedesktop.DBus.Properties"
+ERR_PREFIX = "org.pipewire.Telephony.Error."
+
+ERR_SERVICE_MISSING = {
+    "org.freedesktop.DBus.Error.ServiceUnknown",
+    "org.freedesktop.DBus.Error.NameHasNoOwner",
+}
+ERR_OBJECT_GONE = {
+    "org.freedesktop.DBus.Error.UnknownObject",
+    "org.freedesktop.DBus.Error.UnknownMethod",
+    "org.freedesktop.DBus.Error.UnknownInterface",
+}
+ERR_TIMEOUT = {
+    "org.freedesktop.DBus.Error.NoReply",
+    "org.freedesktop.DBus.Error.Timeout",
+    "org.freedesktop.DBus.Error.TimedOut",
+}
+
+DBUS_TIMEOUT = 10  # seconds, for hangup etc.
+QUERY_TIMEOUT = 4  # seconds, for GetManagedObjects (status/watch must stay responsive)
+DIAL_TIMEOUT = 30  # seconds, for Dial/Answer (the phone may be slow to reply)
+
+RINGING = ("incoming", "waiting")
+ENDED = ("disconnected",)
+RECENTS_MAX = 50
+
+NO_PHONE_MSG = ("No phone connected over Bluetooth. Pair and connect your phone "
+                "(e.g. bluetoothctl connect <address>), then try again.")
+NO_SERVICE_MSG = ("No phone connected over Bluetooth (the PipeWire telephony service "
+                  "%s is not running; is WirePlumber up?)." % BUS_NAME)
+
+# HFP codec ids; 0 = no audio connection negotiated yet
+CODECS = {0: "none", 1: "CVSD", 2: "mSBC", 3: "LC3-SWB"}
+
+
+class PhoneError(Exception):
+    """An error with a user-readable one-line message."""
+
+
+def log(msg):
+    print("phone: " + msg, file=sys.stderr, flush=True)
+
+
+def one_line(s):
+    return " ".join(str(s).split())
+
+
+def describe_dbus_error(e):
+    name = e.get_dbus_name() or ""
+    msg = one_line(e.get_dbus_message() or "")
+    friendly = {
+        "Failed": "The phone rejected the request",
+        "InProgress": "Another request is already in progress; try again in a moment",
+        "InvalidFormat": "The phone rejected the number/tone format",
+        "InvalidState": "That isn't possible in the current call state",
+        "NotSupported": "The phone doesn't support that operation",
+        "CME": "The phone reported an error",
+    }
+    if name.startswith(ERR_PREFIX):
+        short = name[len(ERR_PREFIX):]
+        base = friendly.get(short, "Telephony error (%s)" % short)
+    elif name in ERR_SERVICE_MISSING:
+        return NO_SERVICE_MSG
+    elif name in ERR_OBJECT_GONE:
+        return "The phone or call went away (it may have just disconnected or ended)."
+    elif name in ERR_TIMEOUT:
+        base = "The telephony service did not respond in time"
+        msg = ""
+    else:
+        base = "D-Bus error" + (" (%s)" % name if name else "")
+    if msg and msg.lower().rstrip(".") != base.lower():
+        return "%s: %s" % (base, msg)
+    return base + "."
+
+
+# --------------------------------------------------------------------------
+# Numbers
+
+_NUMBERISH = re.compile(r"\s*(?:tel:)?[+0-9*#()\s.\-/]+\s*", re.I)
+
+
+def normalize_number(s):
+    """Keep a leading '+', digits, '*' and '#'; drop everything else."""
+    s = (s or "").strip()
+    if s.lower().startswith("tel:"):
+        s = s[4:]
+    out = []
+    for ch in s:
+        if ch in "0123456789*#":
+            out.append(ch)
+        elif ch == "+" and not out:
+            out.append(ch)
+    n = "".join(out)
+    return "" if n == "+" else n
+
+
+def looks_like_number(s):
+    return bool(_NUMBERISH.fullmatch(s or "")) and bool(re.search(r"[0-9*#]", s))
+
+
+def _digits(s):
+    return re.sub(r"[^0-9]", "", s or "")
+
+
+def numbers_match(a, b):
+    """Equal if the last 10 digits match (when both have >= 10), else exact digits."""
+    da, db = _digits(a), _digits(b)
+    if not da or not db:
+        na, nb = normalize_number(a), normalize_number(b)
+        return bool(na) and na == nb
+    if len(da) >= 10 and len(db) >= 10:
+        return da[-10:] == db[-10:]
+    return da == db
+
+
+# --------------------------------------------------------------------------
+# Contacts and favorites
+
+def _vcard_unescape(v):
+    out, i = [], 0
+    while i < len(v):
+        c = v[i]
+        if c == "\\" and i + 1 < len(v):
+            n = v[i + 1]
+            out.append("\n" if n in "nN" else n)
+            i += 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out).strip()
+
+
+def _unfold_vcard(text):
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out = []
+    for line in lines:
+        if line[:1] in (" ", "\t") and out:
+            out[-1] += line[1:]
+        elif out and out[-1].endswith("=") and "QUOTED-PRINTABLE" in out[-1].split(":", 1)[0].upper():
+            out[-1] = out[-1][:-1] + line  # vCard 2.1 quoted-printable soft break
+        else:
+            out.append(line)
+    return out
+
+
+_LABEL_PREF = ["iphone", "mobile", "main", "home", "work", "other", "fax", "pager"]
+
+
+def parse_vcf(text):
+    """Return a list of contacts: dicts with name, number (raw), label."""
+    import quopri
+    cards, cur = [], None
+    for line in _unfold_vcard(text):
+        if ":" not in line:
+            continue
+        left, value = line.split(":", 1)
+        parts = left.split(";")
+        prop, group = parts[0], None
+        if "." in prop:
+            group, prop = prop.rsplit(".", 1)
+        prop = prop.strip().upper()
+        params = parts[1:]
+        if any("QUOTED-PRINTABLE" in p.upper() for p in params):
+            try:
+                value = quopri.decodestring(value.encode()).decode("utf-8", "replace")
+            except Exception:
+                pass
+        if prop == "BEGIN" and value.strip().upper() == "VCARD":
+            cur = {"fn": "", "n": "", "org": "", "tels": [], "labels": {}}
+        elif prop == "END" and value.strip().upper() == "VCARD":
+            if cur is not None:
+                cards.append(cur)
+            cur = None
+        elif cur is None:
+            continue
+        elif prop == "FN":
+            cur["fn"] = _vcard_unescape(value)
+        elif prop == "N":
+            f = [_vcard_unescape(x) for x in re.split(r"(?<!\\);", value)] + [""] * 5
+            cur["n"] = " ".join(x for x in (f[3], f[1], f[2], f[0], f[4]) if x)
+        elif prop == "ORG":
+            cur["org"] = _vcard_unescape(re.split(r"(?<!\\);", value)[0])
+        elif prop == "TEL":
+            types = []
+            for p in params:
+                if "=" in p:
+                    k, v = p.split("=", 1)
+                    if k.strip().upper() == "TYPE":
+                        types += [t.strip().strip('"').lower() for t in v.split(",")]
+                else:
+                    types.append(p.strip().lower())
+            cur["tels"].append((group, value.strip(), types))
+        elif prop == "X-ABLABEL" and group:
+            lab = _vcard_unescape(value)
+            m = re.fullmatch(r"_\$!<(.*)>!\$_", lab)
+            cur["labels"][group] = (m.group(1) if m else lab).lower()
+
+    contacts = []
+    for c in cards:
+        name = c["fn"] or c["n"] or c["org"]
+        for group, raw, types in c["tels"]:
+            if raw.lower().startswith("tel:"):
+                raw = raw[4:].split(";")[0]
+            if not normalize_number(raw):
+                continue
+            label = c["labels"].get(group) if group else None
+            if not label:
+                t = ["mobile" if x == "cell" else x for x in types]
+                label = next((x for x in _LABEL_PREF if x in t), "")
+            contacts.append({"name": name or raw, "number": raw, "label": label or ""})
+    return contacts
+
+
+def parse_tsv(text, label=""):
+    contacts = []
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#") or "\t" not in line:
+            continue
+        name, number = line.split("\t", 1)
+        number = number.split("\t")[0].strip()
+        if name.strip() and normalize_number(number):
+            contacts.append({"name": name.strip(), "number": number, "label": label})
+    return contacts
+
+
+def favorites_path():
+    return os.path.join(CONFIG_DIR, "favorites.tsv")
+
+
+def _read_text(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        log("cannot read %s: %s" % (path, e.strerror))
+        return None
+
+
+def load_favorites():
+    text = _read_text(favorites_path())
+    if text is None:
+        return []
+    return [{"name": c["name"], "number": normalize_number(c["number"])}
+            for c in parse_tsv(text)]
+
+
+_contacts_cache = None
+
+
+def load_contacts():
+    """Favorites first (label 'favorite'), then contacts.vcf, then contacts.tsv."""
+    global _contacts_cache
+    if _contacts_cache is not None:
+        return _contacts_cache
+    contacts = [dict(f, label="favorite") for f in load_favorites()]
+    for fname, parser in (("contacts.vcf", parse_vcf), ("contacts.tsv", parse_tsv)):
+        text = _read_text(os.path.join(CONFIG_DIR, fname))
+        if text is not None:
+            contacts += parser(text)
+    seen, out = set(), []
+    for c in contacts:
+        key = (c["name"].lower(), normalize_number(c["number"]))
+        if key not in seen:
+            seen.add(key)
+            out.append(c)
+    _contacts_cache = out
+    return out
+
+
+def contact_name_for(number):
+    if not number:
+        return None
+    for c in load_contacts():
+        if numbers_match(c["number"], number):
+            return c["name"]
+    return None
+
+
+def resolve_contact(query):
+    """Resolve a name query to (name, normalised number). Raises PhoneError."""
+    q = query.strip().lower()
+    contacts = load_contacts()
+    if not contacts:
+        raise PhoneError("'%s' is not a number and no contacts were found in %s "
+                         "(favorites.tsv / contacts.vcf / contacts.tsv)." % (query, CONFIG_DIR))
+    matches = [c for c in contacts if q in c["name"].lower()]
+    exact = [c for c in matches if c["name"].lower() == q]
+    if exact:
+        matches = exact
+    if not matches:
+        raise PhoneError("No contact matches '%s'." % query)
+    names = sorted({c["name"] for c in matches})
+    if len(names) > 1:
+        shown = ", ".join(names[:10]) + (", ..." if len(names) > 10 else "")
+        raise PhoneError("'%s' matches %d contacts: %s. Be more specific." % (query, len(names), shown))
+    nums = []
+    for c in matches:
+        if not any(numbers_match(c["number"], o["number"]) for o in nums):
+            nums.append(c)
+    for preferred in (("favorite",), ("iphone", "mobile", "cell")):
+        if len(nums) > 1:
+            pick = [c for c in nums if c["label"] in preferred]
+            if len(pick) == 1:
+                nums = pick
+    if len(nums) > 1:
+        shown = ", ".join("%s (%s)" % (c["number"], c["label"] or "?") for c in nums)
+        raise PhoneError("%s has several numbers: %s. Dial the number directly." % (names[0], shown))
+    return names[0], normalize_number(nums[0]["number"])
+
+
+def _write_atomic(path, text):
+    """Write a temp file in the same directory, fsync, then rename over `path`.
+    Keeps the existing file's mode; new files are 0600."""
+    d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True)
+    try:
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+    except FileNotFoundError:
+        mode = 0o600
+    tmp = os.path.join(d, ".%s.%d.tmp" % (os.path.basename(path), os.getpid()))
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), mode)
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+@contextlib.contextmanager
+def _locked(path):
+    """Exclusive flock on <dir>/.<name>.lock for a read-modify-write of `path`."""
+    d = os.path.dirname(path)
+    lock = os.path.join(d, ".%s.lock" % os.path.basename(path))
+    try:
+        os.makedirs(d, exist_ok=True)
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as e:
+        raise PhoneError("Cannot write in %s: %s" % (d, e.strerror or e))
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+FAVORITE_NAME_MAX = 64
+
+
+def clean_favorite_name(name):
+    """Control chars (tabs, newlines...) -> space, collapse spaces, trim, cap."""
+    s = "".join(ch if ch.isprintable() else " " for ch in str(name or ""))
+    s = " ".join(s.split())[:FAVORITE_NAME_MAX].strip()
+    if not s:
+        raise PhoneError("Favorite name must not be empty.")
+    if s.startswith("#"):
+        raise PhoneError("Favorite name must not start with '#'.")
+    return s
+
+
+def favorite_add(name, number):
+    """Append, or replace the number of an existing (case-insensitive) name.
+
+    Returns (normalised number, replaced?)."""
+    name = clean_favorite_name(name)
+    n = normalize_number(number)
+    if not n or not looks_like_number(number):
+        raise PhoneError("'%s' is not a valid phone number." % one_line(number)[:40])
+    with _locked(favorites_path()):
+        return _favorite_add_locked(name, n)
+
+
+def _favorite_add_locked(name, n):
+    text = _read_text(favorites_path()) or ""
+    lines, replaced = [], False
+    for line in text.splitlines():
+        if not line.lstrip().startswith("#") and "\t" in line:
+            if line.split("\t", 1)[0].strip().lower() == name.lower():
+                if not replaced:
+                    lines.append("%s\t%s" % (name, n))
+                    replaced = True
+                continue
+        lines.append(line)
+    if not replaced:
+        lines.append("%s\t%s" % (name, n))
+    try:
+        _write_atomic(favorites_path(), "\n".join(lines) + "\n")
+    except OSError as e:
+        raise PhoneError("Cannot write %s: %s" % (favorites_path(), e.strerror))
+    return n, replaced
+
+
+def favorite_remove(name):
+    """Remove by case-insensitive name; returns the stored name."""
+    name = clean_favorite_name(name)
+    with _locked(favorites_path()):
+        return _favorite_remove_locked(name)
+
+
+def _favorite_remove_locked(name):
+    text = _read_text(favorites_path())
+    if text is None:
+        raise PhoneError("No favorite named '%s'." % name)
+    lines, found = [], False
+    for line in text.splitlines():
+        if (not line.lstrip().startswith("#") and "\t" in line
+                and line.split("\t", 1)[0].strip().lower() == name.lower()):
+            found = line.split("\t", 1)[0].strip()
+            continue
+        lines.append(line)
+    if not found:
+        raise PhoneError("No favorite named '%s'." % name)
+    try:
+        _write_atomic(favorites_path(), "\n".join(lines) + ("\n" if lines else ""))
+    except OSError as e:
+        raise PhoneError("Cannot write %s: %s" % (favorites_path(), e.strerror))
+    return found
+
+
+# --------------------------------------------------------------------------
+# Recents
+
+def recents_path():
+    return os.path.join(STATE_DIR, "recents.tsv")
+
+
+def load_recents():
+    out = []
+    text = _read_text(recents_path())
+    for line in (text or "").splitlines():
+        if line.startswith("#") or not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) < 3 or not parts[2]:
+            continue
+        out.append({"time": parts[0], "direction": parts[1], "number": parts[2],
+                    "name": parts[3] if len(parts) > 3 else ""})
+    return out
+
+
+def record_recent(number, direction, name=""):
+    """Prepend to recents (deduped by number, capped). Never raises."""
+    n = normalize_number(number)
+    if not n:
+        return
+    try:
+        with _locked(recents_path()):
+            entries = [e for e in load_recents() if not numbers_match(e["number"], n)]
+            entries.insert(0, {"time": str(int(time.time())), "direction": direction,
+                               "number": n, "name": one_line(name or "")})
+            entries = entries[:RECENTS_MAX]
+            _write_atomic(recents_path(), "".join(
+                "\t".join((e["time"], e["direction"], e["number"], e["name"])) + "\n"
+                for e in entries))
+    except (OSError, PhoneError) as e:
+        log("cannot write recents: %s" % (getattr(e, "strerror", None) or e))
+
+
+# --------------------------------------------------------------------------
+# D-Bus state
+
+def py(v):
+    if isinstance(v, dbus.Boolean):
+        return bool(v)
+    if isinstance(v, (dbus.String, dbus.ObjectPath, dbus.Signature)):
+        return str(v)
+    if isinstance(v, int):
+        return int(v)
+    if isinstance(v, float):
+        return float(v)
+    if isinstance(v, dict):
+        return {py(k): py(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [py(x) for x in v]
+    return v
+
+
+def get_bus():
+    try:
+        return dbus.SessionBus()
+    except dbus.DBusException as e:
+        raise PhoneError("Cannot connect to the D-Bus session bus: %s" % one_line(e.get_dbus_message()))
+
+
+def _merge(objs, managed):
+    for path, ifaces in py(managed).items():
+        slot = objs.setdefault(path, {})
+        for iface, props in ifaces.items():
+            slot.setdefault(iface, {}).update(props)
+
+
+def fetch_objects(bus):
+    """Return (service_available, {path: {iface: props}}).
+
+    Queries the root ObjectManager and the ObjectManager of every phone object,
+    merging and deduplicating by path.
+    """
+    objs = {}
+    try:
+        root = bus.get_object(BUS_NAME, ROOT_PATH, introspect=False)
+        _merge(objs, root.GetManagedObjects(dbus_interface=IF_OM, timeout=QUERY_TIMEOUT))
+    except dbus.DBusException as e:
+        if e.get_dbus_name() in ERR_SERVICE_MISSING:
+            return False, {}
+        raise
+    for path in [p for p, i in objs.items() if IF_AG in i]:
+        try:
+            obj = bus.get_object(BUS_NAME, path, introspect=False)
+            _merge(objs, obj.GetManagedObjects(dbus_interface=IF_OM, timeout=QUERY_TIMEOUT))
+        except dbus.DBusException as e:
+            if e.get_dbus_name() not in ERR_OBJECT_GONE:
+                log("listing calls of %s failed: %s" % (path, describe_dbus_error(e)))
+    return True, objs
+
+
+def build_state(available, objs):
+    phones = []
+    for path, ifs in sorted(objs.items()):
+        if IF_AG in ifs:
+            ag, tr = ifs[IF_AG], ifs.get(IF_TRANSPORT, {})
+            phones.append({
+                "path": path,
+                "address": ag.get("Address", ""),
+                "transport_state": tr.get("State", "") or "",
+                "codec": CODECS.get(tr.get("Codec"), tr.get("Codec")),
+                "calls": [],
+            })
+    for path, ifs in sorted(objs.items()):
+        if IF_CALL not in ifs:
+            continue
+        c = ifs[IF_CALL]
+        number = c.get("LineIdentification", "") or ""
+        call = {
+            "path": path,
+            "state": c.get("State", ""),
+            "number": number,
+            "name": c.get("Name", "") or "",
+            "multiparty": bool(c.get("Multiparty", False)),
+            "contact": contact_name_for(number),
+        }
+        owner = None
+        for p in phones:
+            if path.startswith(p["path"].rstrip("/") + "/") and (
+                    owner is None or len(p["path"]) > len(owner["path"])):
+                owner = p
+        if owner is None and phones:
+            owner = phones[0]
+        if owner is None:
+            log("call %s has no phone; ignoring" % path)
+            continue
+        call["phone"] = owner["path"]
+        owner["calls"].append(call)
+    return {"service": available, "phones": phones}
+
+
+def load_state(bus):
+    available, objs = fetch_objects(bus)
+    return build_state(available, objs)
+
+
+def all_calls(state):
+    return [c for p in state["phones"] for c in p["calls"]]
+
+
+def live_calls(state):
+    return [c for c in all_calls(state) if c["state"] not in ENDED]
+
+
+def status_json(state):
+    """The fixed machine-readable status schema (shared with the bar widget)."""
+    return {
+        "service": bool(state["service"]),
+        "phones": [{"path": p["path"], "address": p["address"],
+                    "transport_state": p["transport_state"]} for p in state["phones"]],
+        "calls": [{"path": c["path"], "phone": c["phone"], "state": c["state"],
+                   "number": c["number"] or "", "name": json_name(c)}
+                  for c in live_calls(state)],
+    }
+
+
+EMPTY_STATUS = {"service": False, "phones": [], "calls": []}
+
+
+def json_name(call):
+    """Local contact/favorite name, else the phone's Call1.Name (sanitised, capped)."""
+    if call.get("contact"):
+        return call["contact"]
+    name = "".join(ch if ch.isprintable() else " " for ch in call.get("name") or "")
+    return " ".join(name.split())[:64]
+
+
+def require_phone(state):
+    if not state["service"]:
+        raise PhoneError(NO_SERVICE_MSG)
+    if not state["phones"]:
+        raise PhoneError(NO_PHONE_MSG)
+    return state["phones"][0]
+
+
+def display_name(call):
+    return call.get("contact") or call.get("name") or call.get("number") or "Unknown caller"
+
+
+def describe_call(call):
+    who = call.get("contact") or call.get("name")
+    num = call.get("number") or "unknown number"
+    return "%s (%s)" % (who, num) if who else num
+
+
+def ag_iface(bus, path):
+    return dbus.Interface(bus.get_object(BUS_NAME, path, introspect=False), IF_AG)
+
+
+def call_iface(bus, path):
+    return dbus.Interface(bus.get_object(BUS_NAME, path, introspect=False), IF_CALL)
+
+
+# --------------------------------------------------------------------------
+# Actions shared by CLI and interactive mode
+
+def resolve_target(text):
+    """Return (name or None, normalised number) for a dial argument."""
+    text = text.strip()
+    if not text:
+        raise PhoneError("Nothing to dial.")
+    if looks_like_number(text):
+        n = normalize_number(text)
+        if not n:
+            raise PhoneError("'%s' is not a valid number." % text)
+        return contact_name_for(n), n
+    return resolve_contact(text)
+
+
+def do_dial(bus, state, name, number):
+    phone = require_phone(state)
+    ag_iface(bus, phone["path"]).Dial(number, timeout=DIAL_TIMEOUT)
+    record_recent(number, "out", name or "")
+
+
+_CALL_PATH_RE = re.compile(r"/[A-Za-z0-9_]+(?:/[A-Za-z0-9_]+)*")
+
+
+def find_call(state, path):
+    """The live call at `path` (from --call), or PhoneError."""
+    if not _CALL_PATH_RE.fullmatch(path or ""):
+        raise PhoneError("Invalid call path '%s'." % path)
+    for c in live_calls(state):
+        if c["path"] == path:
+            return c
+    raise PhoneError("That call has already ended.")
+
+
+def declined_path():
+    return os.path.join(STATE_DIR, "declined.tsv")
+
+
+DECLINED_KEEP_SECONDS = 600
+DECLINED_KEEP_LINES = 50
+
+
+def mark_declined(calls):
+    """Record (time, path, number) of calls rejected while ringing, so the monitor
+    doesn't report them as missed. Call only after Hangup() succeeded."""
+    calls = [c for c in calls if c["state"] in RINGING]
+    if not calls:
+        return
+    now = int(time.time())
+    try:
+        with _locked(declined_path()):
+            keep = []
+            for line in (_read_text(declined_path()) or "").splitlines():
+                parts = line.split("\t")
+                if len(parts) == 3 and parts[0].isdigit() and now - int(parts[0]) < DECLINED_KEEP_SECONDS:
+                    keep.append(line)
+            keep += ["%d\t%s\t%s" % (now, c["path"], normalize_number(c["number"])) for c in calls]
+            _write_atomic(declined_path(), "\n".join(keep[-DECLINED_KEEP_LINES:]) + "\n")
+    except (OSError, PhoneError) as e:
+        log("cannot write %s: %s" % (declined_path(), getattr(e, "strerror", None) or e))
+
+
+def was_declined(call_path, number, since):
+    """True if this call (same path and number, declined at/after `since`) was rejected."""
+    n = normalize_number(number)
+    for line in (_read_text(declined_path()) or "").splitlines():
+        parts = line.split("\t")
+        if (len(parts) == 3 and parts[0].isdigit() and parts[1] == call_path
+                and parts[2] == n and int(parts[0]) >= int(since) - 1):
+            return True
+    return False
+
+
+def _target_call(state, path, expect_number, must_ring=True):
+    """Call for --call PATH. With --expect-number (from a notification button or
+    the bar widget) the path must still hold a call from that same number (and,
+    for answer/decline, still be ringing), or the request is stale."""
+    c = find_call(state, path)
+    if expect_number is not None:
+        if normalize_number(c["number"]) != normalize_number(expect_number) or \
+                (must_ring and c["state"] not in RINGING):
+            raise PhoneError("That call has already ended.")
+    return c
+
+
+def _ringing_call(state):
+    calls = live_calls(state)
+    ringing = ([c for c in calls if c["state"] == "incoming"]
+               or [c for c in calls if c["state"] == "waiting"])
+    return ringing[0] if ringing else None
+
+
+def do_answer(bus, state, path=None, expect_number=None):
+    require_phone(state)
+    if path:
+        c = _target_call(state, path, expect_number)
+        if c["state"] not in RINGING:
+            raise PhoneError("That call is no longer ringing (%s)." % c["state"])
+    else:
+        c = _ringing_call(state)
+        if c is None:
+            raise PhoneError("No incoming call to answer.")
+    if c["state"] == "incoming":
+        call_iface(bus, c["path"]).Answer(timeout=DIAL_TIMEOUT)
+    else:
+        # Answering a waiting call needs the current one put on hold (AT+CHLD=2).
+        ag_iface(bus, c["phone"]).HoldAndAnswer(timeout=DIAL_TIMEOUT)
+    record_recent(c["number"], "in", c.get("contact") or c.get("name"))
+    return c
+
+
+HANGUP_PRIORITY = ("active", "dialing", "alerting", "held")
+
+
+HELD_WAITING_MSG = ("A call is waiting while another is on hold: use 'phone decline' "
+                    "to reject the waiting call or 'phone hangup --all' to end both.")
+
+
+def do_hangup(bus, state, path=None, everything=False, expect_number=None):
+    """End one call: the given one, else the current non-ringing call
+    (active > dialing > alerting > held), else decline the only ringing call.
+    Never ends a waiting call as a side effect; HangupAll only with everything=True."""
+    require_phone(state)
+    calls = live_calls(state)
+    if everything:
+        if not calls:
+            raise PhoneError("No call to hang up.")
+        for phone in sorted({c["phone"] for c in calls}):
+            ag_iface(bus, phone).HangupAll(timeout=DBUS_TIMEOUT)
+        mark_declined(calls)
+        return calls
+    if path:
+        target = _target_call(state, path, expect_number, must_ring=False)
+        if target["state"] == "held" and any(c["state"] == "waiting" for c in calls):
+            raise PhoneError(HELD_WAITING_MSG)
+    else:
+        target = None
+        for st in HANGUP_PRIORITY:
+            target = next((c for c in calls if c["state"] == st), None)
+            if target:
+                break
+        if target is None:
+            target = _ringing_call(state)
+            if target is None:
+                raise PhoneError("No call to hang up.")
+        elif target["state"] == "held" and any(c["state"] == "waiting" for c in calls):
+            # Hangup on a held call may be sent as AT+CHLD=0, which would reject
+            # the waiting caller too: make the user choose explicitly.
+            raise PhoneError(HELD_WAITING_MSG)
+    call_iface(bus, target["path"]).Hangup(timeout=DBUS_TIMEOUT)
+    mark_declined([target])
+    return [target]
+
+
+def do_decline(bus, state, path=None, expect_number=None):
+    """Reject only the ringing call (incoming, else waiting) with Call1.Hangup()."""
+    require_phone(state)
+    if path:
+        target = _target_call(state, path, expect_number)
+        if target["state"] not in RINGING:
+            raise PhoneError("That call is not ringing (%s)." % target["state"])
+    else:
+        target = _ringing_call(state)
+        if target is None:
+            raise PhoneError("No ringing call to decline.")
+    call_iface(bus, target["path"]).Hangup(timeout=DBUS_TIMEOUT)
+    mark_declined([target])
+    return target
+
+
+def clean_tones(tones):
+    t = re.sub(r"[\s\-]", "", tones or "").upper()
+    if not t or not re.fullmatch(r"[0-9*#A-D]+", t):
+        raise PhoneError("Tones must be digits 0-9, *, # or A-D (got '%s')." % (tones or ""))
+    return t
+
+
+def do_tones(bus, state, tones):
+    t = clean_tones(tones)
+    phone = require_phone(state)
+    calls = live_calls(state)
+    target = calls[0]["phone"] if calls else phone["path"]
+    ag_iface(bus, target).SendTones(t, timeout=DBUS_TIMEOUT)
+    return t
+
+
+# --------------------------------------------------------------------------
+# CLI commands
+
+def cmd_dial(args):
+    name, number = resolve_target(" ".join(args.target))
+    bus = get_bus()
+    state = load_state(bus)
+    do_dial(bus, state, name, number)
+    print("Dialling %s" % ("%s (%s)" % (name, number) if name else number))
+    return 0
+
+
+def cmd_answer(args):
+    bus = get_bus()
+    c = do_answer(bus, load_state(bus), args.call, args.expect_number)
+    print("Answered %s" % describe_call(c))
+    return 0
+
+
+def cmd_hangup(args):
+    bus = get_bus()
+    calls = do_hangup(bus, load_state(bus), args.call, args.all, args.expect_number)
+    if len(calls) == 1:
+        c = calls[0]
+        verb = "Declined" if c["state"] in RINGING else "Hung up"
+        print("%s %s" % (verb, describe_call(c)))
+    else:
+        print("Hung up %d calls" % len(calls))
+    return 0
+
+
+def cmd_decline(args):
+    bus = get_bus()
+    c = do_decline(bus, load_state(bus), args.call, args.expect_number)
+    print("Declined %s" % describe_call(c))
+    return 0
+
+
+def cmd_tones(args):
+    bus = get_bus()
+    t = do_tones(bus, load_state(bus), " ".join(args.tones))
+    print("Sent tones %s" % t)
+    return 0
+
+
+def format_status(state):
+    if not state["service"]:
+        return NO_SERVICE_MSG
+    if not state["phones"]:
+        return NO_PHONE_MSG
+    lines = []
+    for p in state["phones"]:
+        audio = p["transport_state"] or "unknown"
+        if p["codec"] not in (None, "", "none"):
+            audio += ", %s" % p["codec"]
+        lines.append("Phone %s (%s) - audio: %s" % (p["address"] or "?", p["path"], audio))
+        calls = [c for c in p["calls"] if c["state"] not in ENDED]
+        if not calls:
+            lines.append("  No calls.")
+        for c in calls:
+            extra = " [conference]" if c["multiparty"] else ""
+            lines.append("  %-12s %s%s" % (c["state"] or "?", describe_call(c), extra))
+    return "\n".join(lines)
+
+
+def cmd_status(args):
+    if args.json:
+        # Always the schema object and exit 0: the bar widget parses this.
+        try:
+            out = status_json(load_state(get_bus()))
+        except (dbus.DBusException, PhoneError) as e:
+            msg = describe_dbus_error(e) if isinstance(e, dbus.DBusException) else str(e)
+            log("status: %s" % msg)
+            out = EMPTY_STATUS
+        print(json.dumps(out))
+        return 0
+    bus = get_bus()
+    state = load_state(bus)
+    print(format_status(state))
+    return 0 if state["phones"] else 1
+
+
+def cmd_favorites(args):
+    action = getattr(args, "fav_action", None)
+    if action == "add":
+        if len(args.words) < 2:
+            raise PhoneError("Usage: phone favorites add <name> <number>")
+        name, number = " ".join(args.words[:-1]), args.words[-1]
+        n, replaced = favorite_add(name, number)
+        print("%s favorite %s: %s" % ("Updated" if replaced else "Added", clean_favorite_name(name), n))
+        return 0
+    if action == "remove":
+        name = " ".join(args.words)
+        print("Removed favorite %s" % favorite_remove(name))
+        return 0
+    favs = load_favorites()
+    if args.json:
+        print(json.dumps(favs))
+    elif not favs:
+        print("No favorites. Add one with: phone favorites add <name> <number>")
+    else:
+        width = max(len(f["name"]) for f in favs)
+        for f in favs:
+            print("%-*s  %s" % (width, f["name"], f["number"]))
+    return 0
+
+
+# --------------------------------------------------------------------------
+# Watching (shared by `monitor` and `watch`)
+
+def fetch_objects_async(bus, done, fail):
+    """Asynchronous fetch_objects(): done(available, objs) or fail(DBusException).
+
+    Being asynchronous, the replies are dispatched in order with the service's
+    signals, so an InterfacesRemoved handled before done() refers to a change the
+    snapshot already reflects."""
+    objs = {}
+
+    def root_ok(managed):
+        _merge(objs, managed)
+        phones = [p for p, i in objs.items() if IF_AG in i]
+        if not phones:
+            done(True, objs)
+            return
+        remaining = [len(phones)]
+
+        def one_done():
+            remaining[0] -= 1
+            if remaining[0] == 0:
+                done(True, objs)
+
+        for path in phones:
+            def ok(m):
+                _merge(objs, m)
+                one_done()
+
+            def err(e, path=path):
+                if e.get_dbus_name() not in ERR_OBJECT_GONE:
+                    log("listing calls of %s failed: %s" % (path, describe_dbus_error(e)))
+                one_done()
+            try:
+                bus.get_object(BUS_NAME, path, introspect=False).GetManagedObjects(
+                    dbus_interface=IF_OM, timeout=QUERY_TIMEOUT, reply_handler=ok, error_handler=err)
+            except dbus.DBusException as e:
+                err(e)
+
+    def root_err(e):
+        if e.get_dbus_name() in ERR_SERVICE_MISSING:
+            done(False, {})
+        else:
+            fail(e)
+
+    try:
+        bus.get_object(BUS_NAME, ROOT_PATH, introspect=False).GetManagedObjects(
+            dbus_interface=IF_OM, timeout=QUERY_TIMEOUT, reply_handler=root_ok, error_handler=root_err)
+    except dbus.DBusException as e:
+        root_err(e)
+
+
+class Watcher:
+    """Follows the telephony service over D-Bus and calls on_state() with a fresh
+    snapshot whenever something may have changed (signals, owner changes, and a
+    periodic safety rescan).
+
+    Queries are asynchronous. A failed query is retried after 1 s, then 2 s, then
+    every 5 s; on_error() is only called after 3 consecutive failures (a missing
+    bus owner is not a failure: it is reported as service=false right away)."""
+
+    verbose = False
+    FAILURES_BEFORE_ERROR = 3
+
+    def __init__(self, bus):
+        from gi.repository import GLib
+        self.GLib = GLib
+        self.bus = bus
+        self.service_up = None
+        self._scheduled = False
+        self._inflight = False
+        self._again = False
+        self._retry_src = None
+        self.failures = 0
+        self.removed = set()           # call paths removed since the previous snapshot
+        self._removed_pending = set()
+        bus.add_signal_receiver(self._on_signal, signal_name="InterfacesAdded",
+                                dbus_interface=IF_OM, bus_name=BUS_NAME)
+        bus.add_signal_receiver(self._on_removed, signal_name="InterfacesRemoved",
+                                dbus_interface=IF_OM, bus_name=BUS_NAME)
+        bus.add_signal_receiver(self._on_signal, signal_name="PropertiesChanged",
+                                dbus_interface=IF_PROPS, bus_name=BUS_NAME)
+        bus.watch_name_owner(BUS_NAME, self._on_owner)
+        GLib.timeout_add_seconds(30, self._tick)
+        self.schedule()
+
+    def _on_signal(self, *args, **kw):
+        self.schedule()
+
+    def _on_removed(self, path, interfaces, *args, **kw):
+        if IF_CALL in [str(i) for i in interfaces]:
+            self._removed_pending.add(str(path))
+        self.schedule()
+
+    def _on_owner(self, owner):
+        up = bool(owner)
+        if up != self.service_up and self.verbose:
+            log("telephony service %s %s" % (BUS_NAME, "available" if up else "not running"))
+        self.service_up = up
+        self.schedule()
+
+    def _tick(self):
+        global _contacts_cache
+        _contacts_cache = None  # pick up edits to contacts/favorites
+        self.schedule()
+        return True
+
+    def schedule(self):
+        if not self._scheduled:
+            self._scheduled = True
+            self.GLib.idle_add(self.rescan)
+
+    def rescan(self):
+        self._scheduled = False
+        if self._inflight:
+            self._again = True
+            return False
+        self._inflight = True
+        fetch_objects_async(self.bus, self._fetched, self._fetch_failed)
+        return False
+
+    def _fetched(self, available, objs):
+        self._inflight = False
+        self.failures = 0
+        if self._retry_src:
+            self.GLib.source_remove(self._retry_src)
+            self._retry_src = None
+        self.removed, self._removed_pending = self._removed_pending, set()
+        try:
+            state = build_state(available, objs)
+        except Exception:
+            log("building state failed:\n" + traceback.format_exc())
+        else:
+            self._safe(self.on_state, state)
+        if self._again:
+            self._again = False
+            self.schedule()
+
+    def _fetch_failed(self, e):
+        self._inflight = False
+        self._again = False  # the retry below covers it
+        self.failures += 1
+        log("query failed (%d in a row): %s" % (self.failures, describe_dbus_error(e)))
+        if self.failures >= self.FAILURES_BEFORE_ERROR:
+            self._safe(self.on_error)
+        delay = {1: 1, 2: 2}.get(self.failures, 5)
+        if self._retry_src:
+            self.GLib.source_remove(self._retry_src)
+        self._retry_src = self.GLib.timeout_add_seconds(delay, self._retry)
+
+    def _retry(self):
+        self._retry_src = None
+        self.schedule()
+        return False
+
+    @staticmethod
+    def _safe(fn, *args):
+        try:
+            fn(*args)
+        except Exception:
+            log("handler failed:\n" + traceback.format_exc())
+
+    def on_error(self):
+        """The service could not be queried several times in a row."""
+
+    def on_state(self, state):
+        raise NotImplementedError
+
+
+class StatusPrinter(Watcher):
+    """`phone watch`: print the status whenever it changes."""
+
+    def __init__(self, bus, loop, as_json):
+        self.loop = loop
+        self.as_json = as_json
+        self.last = None
+        super().__init__(bus)
+
+    def on_error(self):
+        # After repeated failures: the same answer `status --json` gives.
+        self._emit(json.dumps(EMPTY_STATUS, separators=(",", ":")) if self.as_json
+                   else "Telephony service is not responding.\n")
+
+    def on_state(self, state):
+        if self.as_json:
+            self._emit(json.dumps(status_json(state), separators=(",", ":")))
+        else:
+            self._emit(format_status(state) + "\n")
+
+    def _emit(self, out):
+        if out == self.last:
+            return
+        self.last = out
+        try:
+            sys.stdout.write(out + "\n")
+            sys.stdout.flush()
+        except (BrokenPipeError, OSError):
+            self.loop.quit()
+
+
+OMARCHY_BIN = "/usr/share/omarchy/bin"
+GLYPH_RINGING = "\U000F03F2"   # nf-md-phone
+GLYPH_MISSED = "\U000F03F5"    # nf-md-phone_hangup
+HEADLINE_INCOMING = "Incoming call"
+HEADLINE_WAITING = "Call waiting"
+SELF_PATH = os.path.realpath(os.path.abspath(sys.argv[0] if sys.argv[0] else __file__))
+NOOP = "/usr/bin/true"
+
+
+def safe_text(s, limit):
+    """Make phone/contact-provided text inert for the Omarchy notification shell.
+
+    The shell decodes HTML entities up to three times before rendering and then
+    re-enables <b>, <i>, <a href> etc., so entity-escaping alone would be undone.
+    Replace the markup characters with look-alikes instead, drop control
+    characters, and cap the length.
+    """
+    s = "".join(ch for ch in str(s or "") if ch.isprintable())
+    s = s.replace("&", "\uFF06").replace("<", "\u2039").replace(">", "\u203A")
+    s = " ".join(s.split())
+    return s if len(s) <= limit else s[:limit - 1] + "\u2026"
+
+
+def caller_description(call):
+    """Notification body. Always starts with the fixed text "From: ", so untrusted
+    caller data can never be read as an omarchy-notification-send option."""
+    who = call.get("contact") or call.get("name")
+    num = call.get("number")
+    if who and num:
+        return "From: %s\n%s" % (safe_text(who, 64), safe_text(num, 32))
+    if who or num:
+        return "From: %s" % (safe_text(who, 64) if who else safe_text(num, 32))
+    return "From: unknown caller"
+
+
+def ringing_argv(call, headline):
+    """Arguments for omarchy-notification-send for a ringing call.
+
+    No --app-name: the default "omarchy-action" is the one app the Omarchy shell
+    shows during Do Not Disturb / fullscreen, and it is never kept in history.
+    The first action is also what a click on the card body runs, so it is a
+    harmless "Ignore". Untrusted data goes only after --with (appended to every
+    action's argv: harmless for /usr/bin/true)."""
+    return ["-g", GLYPH_RINGING, "-u", "critical", "--sticky", "--transient",
+            headline, caller_description(call),
+            "--action", "Ignore", NOOP,
+            "--action", "Answer", SELF_PATH, "answer", "--notify-errors",
+            "--action", "Decline", SELF_PATH, "decline", "--notify-errors",
+            "--with", "--call", call["path"],
+            "--expect-number=" + normalize_number(call.get("number"))]
+
+
+def missed_argv(call):
+    """A separate card (not -r over the ringing one): with --app-name Phone it is
+    kept quiet during Do Not Disturb but recorded in the notification history."""
+    return ["--app-name", "Phone", "-g", GLYPH_MISSED, "-u", "normal",
+            "Missed call", caller_description(call)]
+
+
+def error_argv(headline, msg):
+    return ["-g", GLYPH_MISSED, "-u", "normal", headline, "Error: " + safe_text(msg, 200)]
+
+
+def _child_env():
+    env = dict(os.environ)
+    path = env.get("PATH", "/usr/local/bin:/usr/bin")
+    if OMARCHY_BIN not in path.split(":"):
+        env["PATH"] = path + ":" + OMARCHY_BIN
+    return env
+
+
+def _tool(env_var, name):
+    if os.environ.get(env_var):
+        return shlex.split(os.environ[env_var])
+    found = shutil.which(name, path=_child_env()["PATH"])
+    return [found or os.path.join(OMARCHY_BIN, name)]
+
+
+class Monitor(Watcher):
+    """`phone monitor`: incoming-call notifications through omarchy-notification-send.
+
+    PipeWire reuses call object paths (each call takes the lowest free id), so
+    everything is tracked per *session*: one ring of one call on one path. A path
+    starts a new session when its number changes from one number to another, when
+    its object was removed and re-added since the last snapshot, or when it comes
+    back after ending. A number arriving late (empty -> number) updates the session
+    and its card in place.
+
+    Cards: each ringing session owns a card. All card operations (send/replace
+    with -p/-r, summary dismiss) for one headline run strictly one after another,
+    chained on child exit, so a dismiss can never land on a newer card. A card is
+    handed over (replaced in place via -r) when a reused path rings again in the
+    same snapshot. If a summary dismiss would also close another live card with
+    the same headline, that card is re-sent afterwards.
+    """
+
+    verbose = True
+    MISSED_GRACE_MS = 700   # let a decline (another process) record itself first
+    CHILD_DEADLINE = 30     # seconds before a stuck notifier's process group is killed
+
+    def __init__(self, bus):
+        self.notify_cmd = _tool("PHONE_NOTIFY_CMD", "omarchy-notification-send")
+        self.dismiss_cmd = _tool("PHONE_DISMISS_CMD", "omarchy-notification-dismiss")
+        self.phones = {}
+        self.sessions = {}     # call path -> session
+        self.cards = []        # live cards
+        self.queues = {}       # headline -> {"busy": bool, "ops": [(kind, card)]}
+        self.children = []     # [{"p", "start", "on_exit", "capture"}]
+        self._reap_src = None
+        self.pending = {}      # id(session) -> (GLib source id, session): missed-call checks
+        super().__init__(bus)
+
+    # -- child processes: polled with a short timer, never waited on
+    def _spawn(self, argv, on_exit=None, capture=False):
+        try:
+            p = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+                                 env=_child_env(), start_new_session=True)
+        except OSError as e:
+            log("cannot run %s: %s" % (argv[0], e.strerror))
+            return False
+        self.children.append({"p": p, "start": time.monotonic(), "on_exit": on_exit,
+                              "capture": capture})
+        if self._reap_src is None:
+            self._reap_src = self.GLib.timeout_add(50, self._reap_tick)
+        return True
+
+    def _reap(self, kill_all=False):
+        done, keep = [], []
+        for ch in self.children:
+            p = ch["p"]
+            try:
+                exited = os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except ChildProcessError:
+                exited = True
+            stuck = kill_all or time.monotonic() - ch["start"] > self.CHILD_DEADLINE
+            if exited is None and not stuck:
+                keep.append(ch)
+                continue
+            # Leader is a zombie (or stuck), so its pgid can't be reused yet:
+            # kill whatever is left in its process group, then reap it.
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                out, _ = p.communicate(timeout=1)
+            except subprocess.TimeoutExpired:
+                keep.append(ch)
+                continue
+            done.append((ch, p.returncode, out or b""))
+        self.children = keep
+        for ch, rc, out in done:
+            if ch["on_exit"]:
+                self._safe(ch["on_exit"], rc, out)
+
+    def _reap_tick(self):
+        self._reap()
+        if self.children:
+            return True
+        self._reap_src = None
+        return False
+
+    # -- per-headline card queue
+    def _enqueue(self, kind, card):
+        q = self.queues.setdefault(card["headline"], {"busy": False, "ops": []})
+        if kind == "send" and any(k == "send" and c is card for k, c in q["ops"]):
+            return  # a queued send already uses the latest call data when it runs
+        q["ops"].append((kind, card))
+        self._pump(card["headline"])
+
+    def _pump(self, headline):
+        q = self.queues[headline]
+        while not q["busy"] and q["ops"]:
+            kind, card = q["ops"].pop(0)
+            started = self._run_send(card) if kind == "send" else self._run_dismiss(card)
+            q["busy"] = bool(started)
+
+    def _op_done(self, headline):
+        self.queues[headline]["busy"] = False
+        self._pump(headline)
+
+    def _run_send(self, card):
+        if not card["live"]:
+            return False
+        call = card["sess"]["call"]
+        argv = self.notify_cmd + ["-p"]
+        if card["id"]:
+            argv += ["-r", str(card["id"])]
+        argv += ringing_argv(call, card["headline"])
+        card["shown"] = True
+
+        def on_exit(rc, out):
+            ids = re.findall(rb"^\s*(\d+)\s*$", out, re.M)
+            if ids:
+                card["id"] = int(ids[-1])
+            if rc:
+                log("notifier exited with status %s" % rc)
+            self._op_done(card["headline"])
+
+        log("%s '%s' card for %s (%s)" % ("replacing" if card["id"] else "showing",
+                                          card["headline"], card["sess"]["path"],
+                                          card["sess"]["number"] or "unknown"))
+        return self._spawn(argv, on_exit, capture=True)
+
+    def _run_dismiss(self, card):
+        headline = card["headline"]
+
+        def on_exit(rc, out):
+            # A summary dismiss closes every card with this headline: put back
+            # any other live one that was already showing.
+            for other in self.cards:
+                if other is not card and other["live"] and other["shown"] \
+                        and other["headline"] == headline:
+                    self._enqueue("send", other)
+            self._op_done(headline)
+
+        log("dismissing '%s' card for %s" % (headline, card["sess"]["path"]))
+        return self._spawn(self.dismiss_cmd + [headline], on_exit)
+
+    def _card_for(self, sess, headline):
+        card = {"headline": headline, "id": None, "shown": False, "live": True, "sess": sess}
+        self.cards.append(card)
+        sess["card"] = card
+        return card
+
+    def _drop_card(self, sess):
+        card = sess.get("card")
+        if not card:
+            return
+        sess["card"] = None
+        card["live"] = False
+        self.cards = [c for c in self.cards if c is not card]
+        if card["shown"]:
+            self._enqueue("dismiss", card)
+        # else: its queued send is skipped when it comes up
+
+    # -- sessions
+    def _forget_all(self):
+        for sess in list(self.sessions.values()):
+            self._finish(sess, phone_gone=True)
+        if self.phones:
+            log("all phones gone")
+        self.phones, self.sessions = {}, {}
+
+    def _new_session(self, path, c):
+        return {"path": path, "number": normalize_number(c["number"]), "start": time.time(),
+                "state": None, "call": c, "rang": False, "answered": False,
+                "card": None, "finished": False}
+
+    def _classify(self, sess, c, removed):
+        """'new' (different call on this path), 'number' (caller ID arrived), or None."""
+        n, old = normalize_number(c["number"]), sess["state"]
+        if sess["path"] in removed:
+            return "new"
+        if n != sess["number"]:
+            if not sess["number"]:
+                return "number"
+            if n:
+                return "new"
+        if old in ENDED and c["state"] not in ENDED:
+            return "new"
+        if c["state"] in RINGING and old is not None and old not in RINGING:
+            return "new"
+        return None
+
+    def on_state(self, state):
+        if not state["service"]:
+            if self.phones or self.sessions:
+                self._forget_all()
+            return
+        removed = self.removed
+
+        phones = {p["path"]: p["address"] for p in state["phones"]}
+        for path in phones.keys() - self.phones.keys():
+            log("phone connected: %s (%s)" % (phones[path] or "?", path))
+        for path in self.phones.keys() - phones.keys():
+            log("phone disconnected: %s (%s)" % (self.phones[path] or "?", path))
+        self.phones = phones
+
+        current = {c["path"]: c for c in all_calls(state)}
+        for path, c in current.items():
+            sess = self.sessions.get(path)
+            kind = self._classify(sess, c, removed) if sess else None
+            inherited = None
+            if kind == "new":
+                log("call %s: path reused by a new call" % path)
+                card = sess.get("card")
+                if card and card["live"] and c["state"] in RINGING and \
+                        card["headline"] == self._headline(c):
+                    inherited, sess["card"] = card, None   # replace in place, no dismiss
+                self._finish(sess, phone_gone=False)
+                sess = None
+            elif kind == "number":
+                log("call %s: caller ID arrived: %s" % (path, describe_call(c)))
+                sess["number"] = normalize_number(c["number"])
+                sess["call"] = c
+                if sess["rang"]:
+                    record_recent(c["number"], "in", c.get("contact") or c.get("name"))
+                if sess.get("card") and sess["card"]["live"]:
+                    self._enqueue("send", sess["card"])
+            if sess is None:
+                sess = self.sessions[path] = self._new_session(path, c)
+                if inherited:
+                    inherited["sess"] = sess
+                    sess["card"] = inherited
+            self._update(sess, c)
+        for path in list(self.sessions):
+            if path not in current:
+                sess = self.sessions.pop(path)
+                if sess["state"] not in ENDED:
+                    log("call %s: %s -> gone" % (path, sess["state"]))
+                self._finish(sess, phone_gone=sess["call"].get("phone") not in phones)
+
+    @staticmethod
+    def _headline(c):
+        return HEADLINE_WAITING if c["state"] == "waiting" else HEADLINE_INCOMING
+
+    def _update(self, sess, c):
+        st, old = c["state"], sess["state"]
+        if st != old:
+            log("call %s: %s -> %s, %s" % (sess["path"], old or "new", st, describe_call(c)))
+        sess["state"], sess["call"] = st, c
+        if st == "active":
+            sess["answered"] = True
+        if st in RINGING and not sess["rang"]:
+            sess["rang"] = True
+            record_recent(c["number"], "in", c.get("contact") or c.get("name"))
+            card = sess.get("card") or self._card_for(sess, self._headline(c))
+            if not any(x is card for x in self.cards):
+                self.cards.append(card)
+            self._enqueue("send", card)
+        elif st not in RINGING:
+            self._drop_card(sess)
+        if st in ENDED:
+            self._finish(sess, phone_gone=False)
+
+    def _finish(self, sess, phone_gone):
+        if sess["finished"]:
+            return
+        sess["finished"] = True
+        self._drop_card(sess)
+        if sess["rang"] and not sess["answered"] and not phone_gone:
+            src = self.GLib.timeout_add(self.MISSED_GRACE_MS, self._maybe_missed, sess)
+            self.pending[id(sess)] = (src, sess)
+
+    def _maybe_missed(self, sess):
+        self.pending.pop(id(sess), None)
+        if was_declined(sess["path"], sess["number"], sess["start"]):
+            log("call %s from %s was declined; no missed-call card"
+                % (sess["path"], sess["number"] or "unknown"))
+        else:
+            log("missed call on %s from %s" % (sess["path"], sess["number"] or "unknown"))
+            self._spawn(self.notify_cmd + missed_argv(sess["call"]))
+        return False
+
+    def shutdown(self):
+        # Undecided missed-call checks are dropped: a wrong "Missed call" for a
+        # call that was just declined is worse than none at shutdown.
+        for src, sess in list(self.pending.values()):
+            self.GLib.source_remove(src)
+        self.pending.clear()
+        for sess in list(self.sessions.values()):
+            self._drop_card(sess)
+        deadline = time.monotonic() + 3
+        while (self.children or any(q["ops"] for q in self.queues.values())) \
+                and time.monotonic() < deadline:
+            self._reap()
+            time.sleep(0.05)
+        self._reap(kill_all=True)
+
+
+def _run_loop(make):
+    from dbus.mainloop.glib import DBusGMainLoop
+    from gi.repository import GLib
+    DBusGMainLoop(set_as_default=True)
+    bus = get_bus()
+    loop = GLib.MainLoop()
+    obj = make(bus, loop)
+
+    def stop(*_):
+        loop.quit()
+        return False
+
+    try:
+        from gi.repository import GLibUnix
+        add_signal = GLibUnix.signal_add
+    except ImportError:
+        add_signal = GLib.unix_signal_add
+    add_signal(GLib.PRIORITY_DEFAULT, signal.SIGTERM, stop)
+    add_signal(GLib.PRIORITY_DEFAULT, signal.SIGINT, stop)
+    loop.run()
+    return obj
+
+
+def cmd_monitor(args):
+    log("monitoring %s at %s" % (BUS_NAME, ROOT_PATH))
+    mon = _run_loop(lambda bus, loop: Monitor(bus))
+    mon.shutdown()
+    log("monitor stopped")
+    return 0
+
+
+def cmd_watch(args):
+    from gi.repository import GLib
+
+    def make(bus, loop):
+        # Quit when whoever reads our stdout goes away (pipe closed).
+        try:
+            GLib.io_add_watch(sys.stdout.fileno(), GLib.PRIORITY_DEFAULT,
+                              GLib.IO_HUP | GLib.IO_ERR, lambda *a: (loop.quit(), False)[1])
+        except (OSError, ValueError):
+            pass
+        return StatusPrinter(bus, loop, args.json)
+
+    _run_loop(make)
+    try:
+        sys.stdout.flush()
+    except (BrokenPipeError, OSError):
+        pass
+    # Avoid "Exception ignored ... BrokenPipeError" at interpreter shutdown.
+    try:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    except OSError:
+        pass
+    return 0
+
+
+# --------------------------------------------------------------------------
+# Interactive mode
+
+def _gum(args, input_text=None):
+    try:
+        r = subprocess.run(["gum"] + args, input=input_text, stdout=subprocess.PIPE, text=True)
+    except FileNotFoundError:
+        raise PhoneError("gum is not installed (needed for interactive mode).")
+    return r.returncode, r.stdout.rstrip("\n")
+
+
+def wait_key(prompt="Press any key to close."):
+    print(prompt, flush=True)
+    if not sys.stdin.isatty():
+        return
+    import termios
+    import tty
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        os.read(fd, 1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def build_dial_entries():
+    """Ordered (label, number) list for the picker: favorites, recents, contacts."""
+    entries, keys = [], []
+
+    def add(label, number):
+        n = normalize_number(number)
+        if not n or any(numbers_match(n, k) for k in keys):
+            return
+        keys.append(n)
+        entries.append((label, n))
+
+    for f in load_favorites():
+        add("★ %s — %s" % (f["name"], f["number"]), f["number"])
+    for r in load_recents():
+        name = contact_name_for(r["number"]) or r["name"]
+        add("%s — %s" % (name, r["number"]) if name else r["number"], r["number"])
+    for c in sorted(load_contacts(), key=lambda c: c["name"].lower()):
+        label = c["name"] + (" (%s)" % c["label"] if c["label"] else "")
+        add("%s — %s" % (label, c["number"]), c["number"])
+    seen, out = set(), []
+    for label, n in entries:
+        if label in seen:
+            label = "%s [%s]" % (label, n)
+        seen.add(label)
+        out.append((label, n))
+    return out
+
+
+def pick_target(phone):
+    entries = build_dial_entries()
+    mapping = dict(entries)
+    header = "Call with %s — type a name or number, Enter to dial, Ctrl-C to quit" % (
+        phone["address"] or "phone")
+    rc, out = _gum(["filter", "--no-strict", "--header", header,
+                    "--placeholder", "Name or number…"],
+                   input_text="\n".join(label for label, _ in entries) + "\n")
+    out = out.strip()
+    if rc != 0 or not out:
+        return None
+    if out in mapping:
+        n = mapping[out]
+        return contact_name_for(n), n
+    return resolve_target(out)
+
+
+class CallView:
+    """Live view of calls with single-key actions, until all calls end."""
+
+    def __init__(self, bus, before=None):
+        self.bus = bus
+        self.before = before  # call paths that existed before we dialled
+        self.active_since = {}
+        self.message = ""
+
+    def run(self):
+        import termios
+        import tty
+        fd = sys.stdin.fileno()
+        is_tty = sys.stdin.isatty()
+        old = termios.tcgetattr(fd) if is_tty else None
+        start = time.monotonic()
+        seen = False
+        last = None
+        try:
+            if is_tty:
+                tty.setcbreak(fd)
+            while True:
+                try:
+                    state = load_state(self.bus)
+                except dbus.DBusException as e:
+                    self.message = describe_dbus_error(e)
+                    state = None
+                if state is not None and not state["phones"]:
+                    self._draw("Phone disconnected.")
+                    time.sleep(1.5)
+                    return
+                calls = live_calls(state) if state else []
+                if self.before is not None and not seen:
+                    new = [c for c in calls if c["path"] not in self.before]
+                    if not new:
+                        if time.monotonic() - start > 15:
+                            self._draw("The phone did not report the call. Check the phone.")
+                            time.sleep(2)
+                            return
+                        calls = []
+                if calls:
+                    seen = True
+                elif seen:
+                    self._draw("Call ended.")
+                    time.sleep(1.5)
+                    return
+                screen = self._render(calls, waiting_for_dial=not seen)
+                if screen != last:
+                    self._draw(screen)
+                    last = screen
+                key = self._read_key(fd, 0.4) if is_tty else (time.sleep(0.4) or "")
+                if key:
+                    if not self._handle_key(key.lower(), fd, old):
+                        return
+                    last = None
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if old is not None:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+    def _render(self, calls, waiting_for_dial):
+        lines = ["\033[1mPhone\033[0m", ""]
+        if waiting_for_dial:
+            lines.append("  Dialling…")
+        now = time.monotonic()
+        for c in calls:
+            st = c["state"]
+            if st == "active":
+                t = int(now - self.active_since.setdefault(c["path"], now))
+                st = "active %d:%02d" % (t // 60, t % 60)
+            lines.append("  %-14s %s" % (st, describe_call(c)))
+        lines.append("")
+        keys = ["[h] hang up", "[t] tones", "[q] close window (call continues)"]
+        if any(c["state"] in RINGING for c in calls):
+            keys[0:0] = ["[a] answer", "[d] decline"]
+        lines.append("  " + "   ".join(keys))
+        if self.message:
+            lines += ["", "  " + self.message]
+        return "\n".join(lines)
+
+    @staticmethod
+    def _draw(text):
+        sys.stdout.write("\033[H\033[2J" + text + "\n")
+        sys.stdout.flush()
+
+    @staticmethod
+    def _read_key(fd, timeout):
+        r, _, _ = select.select([fd], [], [], timeout)
+        if r:
+            return os.read(fd, 8).decode(errors="ignore")[:1]
+        return ""
+
+    def _handle_key(self, key, fd, old):
+        import termios
+        import tty
+        self.message = ""
+        try:
+            state = load_state(self.bus)
+            if key == "h":
+                if live_calls(state):
+                    do_hangup(self.bus, state)
+                    self.message = "Hanging up…"
+                elif self.before is not None:
+                    return False
+            elif key == "a":
+                do_answer(self.bus, state)
+            elif key == "d":
+                do_decline(self.bus, state)
+            elif key == "t":
+                if old is not None:
+                    termios.tcsetattr(fd, termios.TCSADRAIN, old)
+                rc, tones = _gum(["input", "--placeholder", "Tones (0-9 * #)", "--header", "Send tones"])
+                if old is not None:
+                    tty.setcbreak(fd)
+                if rc == 0 and tones.strip():
+                    self.message = "Sent tones %s" % do_tones(self.bus, state, tones)
+            elif key in ("q", "\x1b"):
+                return False
+        except PhoneError as e:
+            self.message = str(e)
+        except dbus.DBusException as e:
+            self.message = describe_dbus_error(e)
+        return True
+
+
+def interactive_calls(bus, state, calls):
+    ringing = [c for c in calls if c["state"] in RINGING]
+    others = [c for c in calls if c["state"] not in RINGING]
+    summary = "\n".join("%s: %s" % (c["state"], describe_call(c)) for c in calls)
+    if ringing and not others:
+        opts = ["Answer", "Decline", "Cancel"]
+    elif ringing:
+        opts = ["Answer (hold current)", "Answer (end current)", "Decline waiting call",
+                "Hang up all", "Show calls", "Cancel"]
+    else:
+        opts = ["Hang up", "Send tones", "Show call", "Cancel"]
+    rc, choice = _gum(["choose", "--header", summary] + opts)
+    if rc != 0 or choice in ("", "Cancel"):
+        return 0
+    if choice == "Answer":
+        do_answer(bus, state)
+        CallView(bus).run()
+    elif choice == "Answer (hold current)":
+        ag_iface(bus, ringing[0]["phone"]).HoldAndAnswer(timeout=DIAL_TIMEOUT)
+        record_recent(ringing[0]["number"], "in", ringing[0].get("contact"))
+        CallView(bus).run()
+    elif choice == "Answer (end current)":
+        ag_iface(bus, ringing[0]["phone"]).ReleaseAndAnswer(timeout=DIAL_TIMEOUT)
+        record_recent(ringing[0]["number"], "in", ringing[0].get("contact"))
+        CallView(bus).run()
+    elif choice in ("Decline", "Decline waiting call"):
+        print("Declined %s" % describe_call(do_decline(bus, state, ringing[0]["path"])))
+    elif choice == "Hang up":
+        do_hangup(bus, state)
+        print("Hung up.")
+    elif choice == "Hang up all":
+        do_hangup(bus, state, everything=True)
+        print("Hung up all calls.")
+    elif choice == "Send tones":
+        rc, tones = _gum(["input", "--placeholder", "Tones (0-9 * #)", "--header", "Send tones"])
+        if rc == 0 and tones.strip():
+            print("Sent tones %s" % do_tones(bus, state, tones))
+    elif choice in ("Show call", "Show calls"):
+        CallView(bus).run()
+    return 0
+
+
+def cmd_interactive(args):
+    try:
+        bus = get_bus()
+        state = load_state(bus)
+        try:
+            phone = require_phone(state)
+        except PhoneError as e:
+            print(e)
+            wait_key()
+            return 1
+        calls = live_calls(state)
+        if calls:
+            return interactive_calls(bus, state, calls)
+        target = pick_target(phone)
+        if target is None:
+            return 0
+        name, number = target
+        state = load_state(bus)
+        before = {c["path"] for c in all_calls(state)}
+        do_dial(bus, state, name, number)
+        CallView(bus, before=before).run()
+        return 0
+    except KeyboardInterrupt:
+        return 0
+    except PhoneError as e:
+        print("phone: %s" % e)
+    except dbus.DBusException as e:
+        print("phone: %s" % describe_dbus_error(e))
+    wait_key()
+    return 1
+
+
+# --------------------------------------------------------------------------
+
+HELP_EPILOG = """\
+With no command, starts the interactive picker (uses gum).
+
+Favorites: %(cfg)s/favorites.tsv (name<TAB>number, file order).
+Contacts:  %(cfg)s/contacts.vcf (vCard, e.g. iCloud export) and/or
+           %(cfg)s/contacts.tsv (name<TAB>number per line).
+Recents:   %(state)s/recents.tsv
+
+Environment: PHONE_BUS_NAME, PHONE_ROOT_PATH, PHONE_CONFIG_DIR,
+             PHONE_STATE_DIR, PHONE_NOTIFY_CMD (replaces omarchy-notification-send),
+             PHONE_DISMISS_CMD (replaces omarchy-notification-dismiss).
+
+'status' exits 0 when a phone is connected, 1 otherwise ('status --json'
+always exits 0 if the session bus is reachable).
+""" % {"cfg": CONFIG_DIR, "state": STATE_DIR}
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="phone",
+        description="Place and answer phone calls over Bluetooth (PipeWire telephony).",
+        epilog=HELP_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", metavar="COMMAND")
+    p = sub.add_parser("dial", help="dial a number, contact or favorite name")
+    p.add_argument("target", nargs="+", help="number or (part of) a contact name")
+    p.set_defaults(func=cmd_dial)
+    for name, func, hlp in (
+            ("answer", cmd_answer, "answer the ringing call (waiting: hold current and answer)"),
+            ("decline", cmd_decline, "reject the ringing call only"),
+            ("hangup", cmd_hangup, "end the current call (active > dialing > alerting > held); "
+                                   "declines if the only call is ringing")):
+        p = sub.add_parser(name, help=hlp)
+        p.add_argument("--call", metavar="PATH", help="act on this call object only")
+        p.add_argument("--notify-errors", action="store_true",
+                       help="also report failures as a desktop notification")
+        p.add_argument("--expect-number", metavar="NUMBER",
+                       help="with --call: refuse unless that call is (still) from this number"
+                            + (" and ringing" if name != "hangup" else "")
+                            + " (use --expect-number=VALUE; empty = withheld)")
+        if name == "hangup":
+            p.add_argument("--all", action="store_true", help="end every call (HangupAll)")
+        p.set_defaults(func=func)
+    p = sub.add_parser("tones", help="send DTMF tones (phone menus)")
+    p.add_argument("tones", nargs="+")
+    p.set_defaults(func=cmd_tones)
+    p = sub.add_parser("status", help="show connected phones and calls")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=cmd_status)
+    p = sub.add_parser("watch", help="print status now and on every change (long-running)")
+    p.add_argument("--json", action="store_true", help="one compact JSON object per line")
+    p.set_defaults(func=cmd_watch)
+    sub.add_parser("monitor", help="incoming-call notifications (long-running)"
+                   ).set_defaults(func=cmd_monitor)
+    p = sub.add_parser("favorites", help="list/add/remove quick-dial favorites",
+                       description="phone favorites [--json] | add <name> <number> | remove <name>")
+    p.add_argument("--json", action="store_true", help="JSON array output")
+    fsub = p.add_subparsers(dest="fav_action", metavar="ACTION")
+    fa = fsub.add_parser("add", help="add or update: add <name> <number>")
+    fa.add_argument("words", nargs="+", metavar="NAME... NUMBER")
+    fr = fsub.add_parser("remove", help="remove <name>")
+    fr.add_argument("words", nargs="+", metavar="NAME")
+    p.set_defaults(func=cmd_favorites)
+    args = ap.parse_args(argv)
+    func = getattr(args, "func", cmd_interactive)
+    try:
+        return func(args)
+    except PhoneError as e:
+        msg = str(e)
+    except dbus.DBusException as e:
+        msg = describe_dbus_error(e)
+    except KeyboardInterrupt:
+        return 130
+    print("phone: %s" % msg, file=sys.stderr)
+    if getattr(args, "notify_errors", False):
+        notify_error("Phone: %s failed" % args.cmd, msg)
+    return 1
+
+
+def notify_error(headline, msg):
+    argv = _tool("PHONE_NOTIFY_CMD", "omarchy-notification-send") + error_argv(headline, msg)
+    try:
+        subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       env=_child_env(), timeout=10, start_new_session=True)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

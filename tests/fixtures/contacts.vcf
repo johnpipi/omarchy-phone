@@ -1,0 +1,32 @@
+BEGIN:VCARD
+VERSION:3.0
+N:Anderson;Alice;;;
+FN:Alice Anderson
+item1.TEL;type=pref:+1 (801) 555-0100
+item1.X-ABLabel:_$!<Mobile>!$_
+TEL;type=HOME;type=VOICE:801.555.0101
+END:VCARD
+BEGIN:VCARD
+VERSION:3.0
+FN:Bob Smith
+TEL;TYPE=CELL:(385) 555-0199
+END:VCARD
+BEGIN:VCARD
+VERSION:3.0
+FN:Carol Smith-Jon
+ es
+item2.TEL:+44 20 7946 
+ 0958
+item2.X-ABLabel:Work Line
+END:VCARD
+BEGIN:VCARD
+VERSION:3.0
+N:Nguyen;Dan;;;
+TEL;type=IPHONE;type=CELL;type=VOICE:tel:+1-415-555-0123
+END:VCARD
+BEGIN:VCARD
+VERSION:3.0
+FN:Pizza\, Inc.
+ORG:Pizza Inc
+TEL;TYPE=WORK:1-800-555-0177
+END:VCARD

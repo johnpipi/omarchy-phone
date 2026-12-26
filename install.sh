@@ -1,47 +1,53 @@
 #!/bin/bash
-# Install omarchy-phone by symlinking the files in this repository into your
-# home directory:
+# Install omarchy-phone into your home directory:
 #
-#   bin/phone                        -> $PREFIX/bin/phone              (PREFIX defaults to $HOME/.local)
-#   systemd/phone-monitor.service    -> $HOME/.config/systemd/user/phone-monitor.service
-#   plugin/johnpipi.omarchy-phone/   -> $HOME/.config/omarchy/plugins/johnpipi.omarchy-phone
+#   bin/phone                      symlink  $PREFIX/bin/phone   (PREFIX defaults to $HOME/.local)
+#   systemd/phone-monitor.service  symlink  $HOME/.config/systemd/user/phone-monitor.service
+#   plugin/johnpipi.omarchy-phone  COPY     $HOME/.config/omarchy/plugins/johnpipi.omarchy-phone
+#
+# The bar widget is copied, not linked, because Omarchy's plugin validator
+# rejects symlinked plugin folders. After editing it in the repo, run
+# ./sync-plugin.sh to update the installed copy.
 #
 # Usage: ./install.sh [--force] [--enable] [--dry-run]
 #
-#   --force    replace an existing file or directory that is not a symlink,
-#              after moving it aside to <name>.bak.<timestamp>. (A plugin
-#              folder backup also gets a leading dot so the Omarchy shell does
-#              not load it as a second copy of the plugin.)
+#   --force    replace an existing file that is not our symlink, or an
+#              installed plugin that differs from the repo copy, after moving
+#              it aside to <name>.bak.<timestamp> (.<name>.bak.<timestamp> for
+#              the plugin, so the Omarchy shell doesn't load the backup).
 #   --enable   also run the follow-up commands: reload systemd, enable and
 #              start phone-monitor.service, and put the widget on the bar.
 #   --dry-run  print what would be done and change nothing.
 #
-# Existing symlinks are replaced without --force. Nothing outside the three
-# targets above is touched. HOME and PREFIX can be overridden, e.g.
-#   HOME=/tmp/fakehome ./install.sh
+# Symlinks that point elsewhere, and a symlinked plugin folder left by an
+# older install, are replaced without --force. The copied plugin is checked
+# with `omarchy plugin validate`. (Unlike sync-plugin.sh, install.sh does not
+# check for a call in progress.)
+# HOME and PREFIX can be overridden, e.g. HOME=/tmp/fakehome ./install.sh
+# (see lib/plugin.sh for the OMARCHY_PHONE_VALIDATE / _STATUS test hooks).
 set -euo pipefail
 
 REPO=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
 PREFIX=${PREFIX:-$HOME/.local}
-PLUGIN_ID=johnpipi.omarchy-phone
 
-force=0; enable=0; dry=0
+FORCE=0; enable=0; DRY=0
 for arg in "$@"; do
   case $arg in
-    --force) force=1 ;;
+    --force) FORCE=1 ;;
     --enable) enable=1 ;;
-    --dry-run) dry=1 ;;
-    -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --dry-run) DRY=1 ;;
+    -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "install.sh: unknown option: $arg" >&2; exit 2 ;;
   esac
 done
+# shellcheck source=lib/plugin.sh
+. "$REPO/lib/plugin.sh"
 
-run() { if ((dry)); then echo "  would run: $*"; else "$@"; fi; }
-stamp=$(date +%Y%m%d-%H%M%S)
+run() { if ((DRY)); then echo "  would run: $*"; else "$@"; fi; }
 
-# link SOURCE TARGET [hidden-backup]
+# link SOURCE TARGET
 link() {
-  local src=$1 dst=$2 hidden=${3:-0} backup
+  local src=$1 dst=$2 backup n
   if [ -L "$dst" ]; then
     if [ "$(readlink -f "$dst")" = "$(readlink -f "$src")" ]; then
       echo "ok       $dst (already linked)"
@@ -50,15 +56,12 @@ link() {
     echo "relink   $dst (was -> $(readlink "$dst"))"
     run rm -f "$dst"
   elif [ -e "$dst" ]; then
-    if ! ((force)); then
+    if ! ((FORCE)); then
       echo "refused  $dst exists and is not a symlink (use --force to back it up and replace it)" >&2
       return 1
     fi
-    if ((hidden)); then
-      backup="$(dirname "$dst")/.$(basename "$dst").bak.$stamp"
-    else
-      backup="$dst.bak.$stamp"
-    fi
+    backup="$dst.bak.$STAMP"; n=1
+    while [ -e "$backup" ] || [ -L "$backup" ]; do n=$((n + 1)); backup="$dst.bak.$STAMP-$n"; done
     echo "backup   $dst -> $backup"
     run mv "$dst" "$backup"
   else
@@ -68,10 +71,36 @@ link() {
   run ln -s "$src" "$dst"
 }
 
+install_plugin() {
+  local dst=$PLUGIN_DST
+  if [ -L "$dst" ]; then
+    echo "copy     $dst (replacing the symlink to $(readlink "$dst") from an older install)"
+    plugin_copy "$PLUGIN_SRC" "$dst"
+  elif [ ! -e "$dst" ]; then
+    echo "copy     $dst"
+    plugin_copy "$PLUGIN_SRC" "$dst"
+  elif plugin_same "$PLUGIN_SRC" "$dst"; then
+    echo "ok       $dst (up to date)"
+    plugin_has_symlinks "$dst" && { echo "error    $dst contains symlinks" >&2; return 1; }
+    plugin_validate "$dst"
+  else
+    if ! ((FORCE)); then
+      echo "refused  $dst differs from the repo copy:" >&2
+      plugin_diff_summary "$PLUGIN_SRC" "$dst" >&2
+      echo "         Use --force to back it up and replace it, or ./sync-plugin.sh --from-live" >&2
+      echo "         to bring the installed version into the repo first." >&2
+      return 1
+    fi
+    echo "replace  $dst (differs from the repo copy):"
+    plugin_diff_summary "$PLUGIN_SRC" "$dst"
+    plugin_copy "$PLUGIN_SRC" "$dst" backup
+  fi
+}
+
 status=0
 link "$REPO/bin/phone" "$PREFIX/bin/phone" || status=1
 link "$REPO/systemd/phone-monitor.service" "$HOME/.config/systemd/user/phone-monitor.service" || status=1
-link "$REPO/plugin/$PLUGIN_ID" "$HOME/.config/omarchy/plugins/$PLUGIN_ID" 1 || status=1
+install_plugin || status=1
 
 if [ "$PREFIX" != "$HOME/.local" ]; then
   echo
@@ -81,7 +110,7 @@ fi
 
 if ((status)); then
   echo
-  echo "Some targets were left alone (see above). Nothing else was changed for them." >&2
+  echo "Some targets were not installed (see above)." >&2
   exit 1
 fi
 

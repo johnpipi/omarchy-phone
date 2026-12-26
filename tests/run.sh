@@ -1,7 +1,7 @@
 #!/bin/bash
 # Run the test suites. Exits non-zero if any suite fails.
 #
-#   tests/run.sh             CLI suites (units, injection, favorites, integration,
+#   tests/run.sh             CLI suites (units, injection, favorites, install, integration,
 #                            integration-reuse, regressions, interactive pty)
 #   tests/run.sh --plugin    also the bar-widget QML harness (opens a window in the
 #                            running Hyprland session; see tests/plugin/README.md)
@@ -15,7 +15,7 @@ TESTS=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 export PHONE_BIN=${PHONE_BIN:-$(dirname "$TESTS")/bin/phone}
 export PYTHONDONTWRITEBYTECODE=1
 
-ALL=(units injection favorites integration integration-reuse regressions pty)
+ALL=(units injection favorites install integration integration-reuse regressions pty)
 plugin=0; selected=()
 for arg in "$@"; do
   case $arg in
@@ -35,6 +35,7 @@ declare -A CMD=(
   [units]="python3 $TESTS/test_units.py"
   [injection]="python3 $TESTS/test_injection.py"
   [favorites]="bash $TESTS/test_favorites.sh"
+  [install]="bash $TESTS/test_install.sh"
   [integration]="dbus-run-session -- bash $TESTS/test_integration.sh"
   [integration-reuse]="env MOCK_REUSE_IDS=1 dbus-run-session -- bash $TESTS/test_integration.sh"
   [regressions]="dbus-run-session -- bash $TESTS/test_regressions.sh"

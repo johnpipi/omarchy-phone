@@ -1,9 +1,14 @@
 #!/bin/bash
-# Remove the symlinks install.sh created. Only symlinks that point into this
-# repository are removed; anything else at those paths (a regular file, a
-# directory, a symlink to somewhere else) is left alone and reported.
+# Remove what install.sh installed:
+#   - the phone and phone-monitor.service symlinks, only if they point into
+#     this repository (anything else at those paths is left alone);
+#   - the installed plugin folder, only if it is identical to the repo copy.
+#     If it differs (edited in place?) it is left alone, unless --force: then
+#     it is moved to .johnpipi.omarchy-phone.bak.<timestamp> in the plugins
+#     folder. A symlinked plugin folder from an older install is removed if it
+#     points into this repository.
 #
-# Usage: ./uninstall.sh [--dry-run]
+# Usage: ./uninstall.sh [--force] [--dry-run]
 #
 # It does not stop or disable the service or touch the bar layout; it prints
 # the commands for that. Your favorites and contacts in ~/.config/phone and
@@ -13,16 +18,18 @@ set -euo pipefail
 
 REPO=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
 PREFIX=${PREFIX:-$HOME/.local}
-PLUGIN_ID=johnpipi.omarchy-phone
 
-dry=0
+FORCE=0; DRY=0
 for arg in "$@"; do
   case $arg in
-    --dry-run) dry=1 ;;
-    -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --force) FORCE=1 ;;
+    --dry-run) DRY=1 ;;
+    -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "uninstall.sh: unknown option: $arg" >&2; exit 2 ;;
   esac
 done
+# shellcheck source=lib/plugin.sh
+. "$REPO/lib/plugin.sh"
 
 unlink_ours() {
   local dst=$1 target
@@ -34,10 +41,28 @@ unlink_ours() {
   case $target in
     "$REPO"/*)
       echo "removed  $dst"
-      ((dry)) || rm -f "$dst"
+      ((DRY)) || rm -f "$dst"
       ;;
     *) echo "kept     $dst (points to $(readlink "$dst"), not into $REPO)" ;;
   esac
+}
+
+remove_plugin() {
+  local dst=$PLUGIN_DST backup
+  if [ -L "$dst" ] || [ ! -e "$dst" ]; then
+    unlink_ours "$dst"
+  elif plugin_same "$PLUGIN_SRC" "$dst"; then
+    echo "removed  $dst (identical to the repo copy)"
+    ((DRY)) || rm -rf "$dst"
+  elif ((FORCE)); then
+    backup=$(plugin_backup_name "$dst")
+    echo "backup   $dst -> $backup (it differed from the repo copy)"
+    ((DRY)) || mv -T "$dst" "$backup"
+  else
+    echo "kept     $dst (differs from the repo copy:"
+    plugin_diff_summary "$PLUGIN_SRC" "$dst"
+    echo "         Use --force to move it to a backup, or ./sync-plugin.sh --from-live to keep the changes.)"
+  fi
 }
 
 unit=$HOME/.config/systemd/user/phone-monitor.service
@@ -52,7 +77,7 @@ else
   unlink_ours "$unit"
 fi
 unlink_ours "$PREFIX/bin/phone"
-unlink_ours "$HOME/.config/omarchy/plugins/$PLUGIN_ID"
+remove_plugin
 
 cat <<EOF
 

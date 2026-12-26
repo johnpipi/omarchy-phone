@@ -69,22 +69,33 @@ From a clone of this repository:
 
     ./install.sh
 
-This creates three symlinks into the repository, so a `git pull` updates the
-installed copy (restart `phone-monitor.service` afterwards so the running
-monitor picks up the new script):
+This installs three things:
 
-| repository file                    | linked as                                              |
-|------------------------------------|--------------------------------------------------------|
-| `bin/phone`                        | `~/.local/bin/phone`                                   |
-| `systemd/phone-monitor.service`    | `~/.config/systemd/user/phone-monitor.service`         |
-| `plugin/johnpipi.omarchy-phone/`   | `~/.config/omarchy/plugins/johnpipi.omarchy-phone`     |
+| repository file                    | installed as                                           | how     |
+|------------------------------------|--------------------------------------------------------|---------|
+| `bin/phone`                        | `~/.local/bin/phone`                                   | symlink |
+| `systemd/phone-monitor.service`    | `~/.config/systemd/user/phone-monitor.service`         | symlink |
+| `plugin/johnpipi.omarchy-phone/`   | `~/.config/omarchy/plugins/johnpipi.omarchy-phone`     | copy    |
 
-If one of those paths already exists and isn't a symlink, `install.sh` leaves
-it alone and exits non-zero. With `--force` it moves the existing file aside to
-`<name>.bak.<timestamp>` first. A plugin folder backup is named
-`.johnpipi.omarchy-phone.bak.<timestamp>`: the leading dot stops the Omarchy
-shell from loading it as a second copy of the plugin. Existing symlinks are
-replaced without `--force`. `--dry-run` shows what would happen.
+The bar widget is copied rather than linked because Omarchy's plugin
+validator (`omarchy plugin validate`) rejects a plugin folder that is a
+symlink. After copying, `install.sh` runs that validator on the installed
+folder and fails loudly if it doesn't pass.
+
+If something already exists at one of those paths:
+
+- **CLI or unit path:** a symlink pointing elsewhere is replaced. Anything
+  else is left alone and `install.sh` exits non-zero. With `--force` the
+  existing file is moved aside to `<name>.bak.<timestamp>` first.
+- **Plugin folder:**
+  - identical to the repo copy: reported as up to date.
+  - differs: refused, with a short list of the files that differ. With
+    `--force` the folder is moved to `.johnpipi.omarchy-phone.bak.<timestamp>`
+    and replaced. The leading dot stops the Omarchy shell from loading the
+    backup as a second copy of the plugin.
+  - a symlink left by an older install: replaced by a copy.
+
+`--dry-run` shows what would happen without changing anything.
 
 Then run the follow-up steps it prints, or rerun with `--enable` to run them
 for you:
@@ -103,32 +114,68 @@ runs `phone` from `PATH`. The service unit runs `%h/.local/bin/phone`. If you
 install with a different `PREFIX`, adjust both.
 
 `install.sh` honours `HOME` and `PREFIX` (default `$HOME/.local`), so you can
-try it against a scratch directory: `HOME=$(mktemp -d) ./install.sh`.
-
-Notes on the symlinked plugin folder:
-
-- The shell's live-reload watcher (`inotifywait -r` on the plugins folder)
-  doesn't follow symlinks, so editing files under `plugin/` may not reload
-  the widget by itself. Restart the shell to be sure the change is picked
-  up.
-- `omarchy plugin validate` refuses symlinks. Validate the repository folder
-  instead: `omarchy plugin validate plugin/johnpipi.omarchy-phone`.
+try it against a scratch directory: `HOME=$(mktemp -d) ./install.sh` (`sync-plugin.sh` and
+`uninstall.sh` honour them too). Two more variables exist for testing:
+`OMARCHY_PHONE_VALIDATE` (the validator command, or `skip`) and
+`OMARCHY_PHONE_STATUS` (the command used to check for a call in progress, or
+`skip`). See `lib/plugin.sh`.
 
 ## Uninstall
 
     systemctl --user disable --now phone-monitor.service
     ./uninstall.sh
 
-`uninstall.sh` removes only the symlinks that point into this repository.
-Anything else at those paths is reported and left in place. While the real
-service is still enabled it keeps the unit link, because systemd can't disable
-a unit whose file is gone. It prints the remaining manual steps:
+`uninstall.sh` removes:
+
+- the `phone` and unit symlinks, but only if they point into this
+  repository. Anything else at those paths is reported and left in place.
+- the installed plugin folder, but only if it is identical to the repo copy.
+  If it differs (for example, it was edited in place) it is left alone and
+  the differences are listed. With `--force` it is moved to
+  `.johnpipi.omarchy-phone.bak.<timestamp>` in the plugins folder instead of
+  being removed. (`./sync-plugin.sh --from-live` keeps the edits instead.)
+
+While the real service is still enabled, `uninstall.sh` keeps the unit link,
+because systemd can't disable a unit whose file is gone. It prints the
+remaining manual steps:
 
 - Remove the `johnpipi.omarchy-phone` entry from `.bar.layout` in
   `~/.config/omarchy/shell.json`, or from the bar settings.
 - Delete the keybinding line, if you added it.
 
 Your favorites, contacts and call history are kept.
+
+## Developing
+
+The CLI and the service unit are symlinked into the repository, so edits to
+`bin/phone` or `systemd/phone-monitor.service` take effect immediately:
+
+- The next `phone` command, and the next bar watcher the widget starts, use
+  the new script.
+- The running monitor keeps the old code until you run
+  `systemctl --user restart phone-monitor.service`.
+- Unit edits also need `systemctl --user daemon-reload`.
+
+The bar widget is a copy, because Omarchy's validator rejects symlinked
+plugin folders, so it has to be synced:
+
+    ./sync-plugin.sh               # repo -> installed copy (the shell reloads the widget)
+    ./sync-plugin.sh --from-live   # installed copy -> repo, after editing the widget in place;
+                                   # then shows `git status --short plugin/`
+    ./sync-plugin.sh --dry-run     # show what would change
+
+Either direction:
+
+- does nothing if both sides are already identical.
+- lists the differing files, then moves the folder being replaced to
+  `.johnpipi.omarchy-phone.bak.<timestamp>` beside it before copying. Backups
+  on the repo side, under `plugin/`, are git-ignored.
+- validates the result.
+- refuses to run while `phone status --json` shows a call, because reloading
+  the widget mid-call would interrupt it. `--force` overrides this.
+
+To validate the repo copy directly:
+`omarchy plugin validate plugin/johnpipi.omarchy-phone`.
 
 ## The `phone` command
 
@@ -347,6 +394,7 @@ non-zero if any suite fails.
 | `units`       | number normalising/matching, vCard/TSV parsing, contact lookup, recents       |
 | `injection`   | hostile caller names/numbers through the real notification command           |
 | `favorites`   | add/remove/list, `--`, name cleaning, locking, file modes, read-only dirs     |
+| `install`     | install.sh, sync-plugin.sh and uninstall.sh against a temporary HOME and a throwaway copy of the repo (the call check uses a stub; the validator only reads the copied folder) |
 | `integration` | every command against the mock: dial, answer, decline, hangup, waiting/held, status/watch JSON, service loss and hangs, the monitor's notifications and buttons |
 | `integration-reuse` | the same, with call ids reused the way PipeWire does (lowest free id) |
 | `regressions` | reused call paths, late caller ID, monitor restart mid-ring, held + waiting   |

@@ -82,3 +82,7 @@ Your favorites and contacts are kept.
 
 [docs/details.md](docs/details.md) covers pairing, every command option, the
 widget and notifications in full, development setup, and running the tests.
+
+## License
+
+[MIT](LICENSE)

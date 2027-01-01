@@ -60,7 +60,7 @@ PAYLOAD = {"manifest.json", "BarWidget.qml", "PhonePanel.qml", "PhoneModel.js",
 # Only for the layout check in tests/test_install.sh, which fails when git
 # tracks a top-level name that is in neither set, so that a new file can't be
 # left out of the plugin unnoticed. The scripts never look at this.
-REPO_ONLY = {".gitignore", "README.md", "LICENSE", "preview.png",
+REPO_ONLY = {".gitignore", "README.md", "LICENSE", "docs", "preview.png",
              "preview-light.png", "bin", "lib", "systemd", "tests",
              "install.sh", "uninstall.sh", "sync-plugin.sh"}
 

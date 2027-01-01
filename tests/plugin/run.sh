@@ -1,6 +1,6 @@
 #!/bin/bash
 # Bar-widget harness: loads the real BarWidget.qml + PhonePanel.qml from
-# <repo>/plugin/johnpipi.omarchy-phone inside a quickshell instance built from
+# the repository root inside a quickshell instance built from
 # the Omarchy shell's QML kit, drives it against stub `phone` commands
 # (tests/plugin/stub, which never touch Bluetooth), prints "HARNESS ..." lines
 # and saves one PNG per step.
@@ -19,7 +19,7 @@
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
-PLUGIN=${PLUGIN_DIR:-$REPO/plugin/johnpipi.omarchy-phone}
+PLUGIN=${PLUGIN_DIR:-$REPO}
 OMARCHY_PATH=${OMARCHY_PATH:-/usr/share/omarchy}
 
 for tool in quickshell hyprctl jq; do

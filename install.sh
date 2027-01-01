@@ -3,11 +3,15 @@
 #
 #   bin/phone                      symlink  $PREFIX/bin/phone   (PREFIX defaults to $HOME/.local)
 #   systemd/phone-monitor.service  symlink  $HOME/.config/systemd/user/phone-monitor.service
-#   plugin/johnpipi.omarchy-phone  COPY     $HOME/.config/omarchy/plugins/johnpipi.omarchy-phone
+#   the bar widget's files         COPY     $HOME/.config/omarchy/plugins/johnpipi.omarchy-phone
 #
-# The bar widget is copied, not linked, because Omarchy's plugin validator
-# rejects symlinked plugin folders. After editing it in the repo, run
-# ./sync-plugin.sh to update the installed copy.
+# The bar widget (manifest.json, *.qml, ... at the top of the repo) is only
+# copied when this is a clone somewhere else, for development. It is copied,
+# not linked, because Omarchy's plugin validator rejects symlinked plugin
+# folders; after editing it in the repo, run ./sync-plugin.sh to update the
+# installed copy. When this folder is itself the installed plugin (it came
+# from `omarchy plugin add`), nothing is copied: the folder is validated and
+# only the two links are made.
 #
 # Usage: ./install.sh [--force] [--enable] [--dry-run]
 #
@@ -16,7 +20,9 @@
 #              it aside to <name>.bak.<timestamp> (.<name>.bak.<timestamp> for
 #              the plugin, so the Omarchy shell doesn't load the backup).
 #              A plugin-path symlink pointing outside this repo is removed
-#              (the link only, never its target).
+#              (the link only, never its target). Also needed to replace an
+#              installed plugin that is a git checkout of its own, or a full
+#              copy of this project that the two links point into.
 #   --enable   also run the follow-up commands: reload systemd, enable and
 #              start phone-monitor.service, and put the widget on the bar.
 #   --dry-run  print what would be done and change nothing.
@@ -41,7 +47,7 @@ for arg in "$@"; do
     --force) FORCE=1 ;;
     --enable) enable=1 ;;
     --dry-run) DRY=1 ;;
-    -h|--help) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "install.sh: unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -77,23 +83,26 @@ link() {
 }
 
 install_plugin() {
-  local dst=$PLUGIN_DST
-  if [ -L "$dst" ]; then
-    local target
+  local dst=$PLUGIN_DST target
+  if plugin_is_self; then
+    plugin_has_symlinks "$REPO" && { echo "error    $REPO contains symlinks" >&2; return 1; }
+    plugin_validate "$REPO" || return 1
+    echo "ok       $dst (this folder is the installed plugin; nothing to copy)"
+    return 0
+  fi
+  plugin_stage_payload || return 1
+  if link_into_repo "$dst"; then
+    echo "copy     $dst (replacing the symlink into this repo left by an older install)"
+    plugin_copy "$PLUGIN_SRC" "$dst"
+  elif [ -L "$dst" ]; then
     target=$(readlink -- "$dst")
-    case $(readlink -f -- "$dst" || true) in
-      "$REPO"/*)
-        echo "copy     $dst (replacing the symlink into this repo left by an older install)"
-        plugin_copy "$PLUGIN_SRC" "$dst" ;;
-      *)
-        if ! ((FORCE)); then
-          echo "refused  $dst is a symlink to $target, not into this repo" >&2
-          echo "         (use --force to remove the link - never its target - and install a copy)" >&2
-          return 1
-        fi
-        echo "copy     $dst (removing the symlink to $target; the target is left alone)"
-        plugin_copy "$PLUGIN_SRC" "$dst" ;;
-    esac
+    if ! ((FORCE)); then
+      echo "refused  $dst is a symlink to $target, not into this repo" >&2
+      echo "         (use --force to remove the link - never its target - and install a copy)" >&2
+      return 1
+    fi
+    echo "copy     $dst (removing the symlink to $target; the target is left alone)"
+    plugin_copy "$PLUGIN_SRC" "$dst"
   elif [ ! -e "$dst" ]; then
     echo "copy     $dst"
     plugin_copy "$PLUGIN_SRC" "$dst"
@@ -115,9 +124,18 @@ install_plugin() {
   fi
 }
 
+# Checked before anything is linked: that folder's own install.sh may have made
+# the links, and a refusal must not leave them pointing here instead.
+if ! ((FORCE)) && root=$(plugin_other_root); then
+  plugin_other_root_message "$root" >&2
+  echo "         (Use --force to back it up and replace it with a copy of this repo's plugin.)" >&2
+  echo "         Nothing was changed." >&2
+  exit 1
+fi
+
 status=0
-link "$REPO/bin/phone" "$PREFIX/bin/phone" || status=1
-link "$REPO/systemd/phone-monitor.service" "$HOME/.config/systemd/user/phone-monitor.service" || status=1
+link "$REPO/bin/phone" "$PHONE_LINK" || status=1
+link "$REPO/systemd/phone-monitor.service" "$UNIT_LINK" || status=1
 install_plugin || status=1
 
 if [ "$PREFIX" != "$HOME/.local" ]; then

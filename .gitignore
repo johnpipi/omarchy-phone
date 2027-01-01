@@ -23,6 +23,10 @@ __pycache__/
 Thumbs.db
 
 # sync-plugin.sh --from-live backups and staging copies
+/.johnpipi.omarchy-phone.bak.*
+/.johnpipi.omarchy-phone.new.*
+/.johnpipi.omarchy-phone.lock
+# The same, left under plugin/ in clones from the old layout
 /plugin/.*.bak.*
 /plugin/.*.new.*
 /plugin/.*.lock

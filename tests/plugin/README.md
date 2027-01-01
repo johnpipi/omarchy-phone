@@ -1,7 +1,7 @@
 # Bar-widget harness
 
-These scripts load the real widget (`plugin/johnpipi.omarchy-phone/BarWidget.qml`
-and `PhonePanel.qml`) in a quickshell instance and drive it against a stub
+These scripts load the real widget (`BarWidget.qml` and `PhonePanel.qml` at the top
+of the repository) in a quickshell instance and drive it against a stub
 `phone` command. The stub never touches Bluetooth or the telephony service.
 
     tests/plugin/run.sh              # all five harnesses
@@ -32,7 +32,7 @@ For each harness, `run.sh`:
 1. makes a temp dir and copies `stub/` into it (the stub logs to `argv.log`
    beside itself, and some scenarios edit their favorites JSON);
 2. builds a quickshell config from the Omarchy shell kit plus the harness
-   file, with `@PLUGIN@` (the repo's plugin folder), `@STUB@` (the stub copy)
+   file, with `@PLUGIN@` (the repository root, or `$PLUGIN_DIR`), `@STUB@` (the stub copy)
    and `@OUT@` (the screenshot dir) substituted;
 3. waits for `HARNESS_DONE` in the log, up to about two minutes;
 4. prints every `HARNESS ...` line and saves a PNG per step to `$OUT` (a

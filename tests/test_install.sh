@@ -84,12 +84,16 @@ print("plugin:", *sorted(tops & PAYLOAD)); print("unknown:", *sorted(tops - PAYL
   OUT=$(layout_of "$tracked_repo")
   check "every tracked top-level entry is a known plugin file or known repo-only" \
     [ "$OUT" = "plugin: ${PAYLOAD[*]}"$'\n'"unknown:" ]
-  : > "$R/Brand New.txt"; : > "$R/LICENSE"; : > "$R/preview.png"; : > "$R/preview-light.png"
+  # Some of these may already exist in the repo: only create the missing ones,
+  # and put the copy back with a hard reset, which also restores real ones.
+  for f in "Brand New.txt" LICENSE preview.png preview-light.png; do
+    [ -e "$R/$f" ] || : > "$R/$f"
+  done
   git -C "$R" add -f "Brand New.txt" LICENSE preview.png preview-light.png
   OUT=$(layout_of "$R")
   check "the layout check catches a new tracked file, and expects LICENSE and the previews" \
     grep -qx "unknown: Brand New.txt" <<<"$OUT"
-  git -C "$R" rm -q -f "Brand New.txt" LICENSE preview.png preview-light.png
+  git -C "$R" reset -q --hard HEAD
 fi
 if [ "$OMARCHY_PHONE_VALIDATE" != skip ]; then
   run omarchy-plugin-validate "$R"

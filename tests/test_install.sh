@@ -397,6 +397,15 @@ nb=$(backups)
 run "$R/uninstall.sh"
 check "strictly identical folder: removed outright, no backup" \
   eval '[ "$RC" = 0 ] && [ ! -e "$DST" ] && [ "$(backups)" = "$nb" ] && grep -q "exactly identical" <<<"$OUT"'
+LOCK=$PLUGINS/.johnpipi.omarchy-phone.lock
+check "uninstall that removed the folder leaves no lock file behind" eval '[ ! -e "$LOCK" ]'
+"$R/install.sh" >/dev/null 2>&1
+check "install after that works and takes a fresh lock file" eval '[ -f "$DST/manifest.json" ] && [ -e "$LOCK" ]'
+echo "// edited in place" >> "$DST/PhonePanel.qml"
+run "$R/uninstall.sh"
+check "uninstall that keeps the folder keeps its lock file" eval '[ "$RC" = 0 ] && [ -d "$DST" ] && [ -e "$LOCK" ]'
+run "$R/uninstall.sh" --force
+check "uninstall --force that moves the folder aside removes the lock file" eval '[ "$RC" = 0 ] && [ ! -e "$DST" ] && [ ! -e "$LOCK" ]'
 
 echo "== replacing always keeps junk in a backup"
 "$R/install.sh" >/dev/null 2>&1

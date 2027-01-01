@@ -259,23 +259,46 @@ plugin_diff_summary() {
 # waiting. Fails (printing why) if another run holds it. Released by
 # plugin_unlock or when the process exits.
 _PLUGIN_LOCK_FD=""
+_PLUGIN_LOCK_FILE=""
 plugin_lock() {
-  local dst=$1 lockfile shown=$1
+  local dst=$1 lockfile shown=$1 try
   [ "$dst" != "$PLUGIN_ROOT_KEY" ] || shown="the plugin files in $REPO"
   lockfile="$(dirname -- "$dst")/.$(basename -- "$dst").lock"
   mkdir -p -- "$(dirname -- "$dst")" || return 1
-  if ! exec {_PLUGIN_LOCK_FD}>>"$lockfile"; then
-    echo "error    cannot open the lock file $lockfile" >&2; _PLUGIN_LOCK_FD=""; return 1
-  fi
-  if ! flock -n "$_PLUGIN_LOCK_FD"; then
+  for try in 1 2 3; do
+    if ! exec {_PLUGIN_LOCK_FD}>>"$lockfile"; then
+      echo "error    cannot open the lock file $lockfile" >&2; _PLUGIN_LOCK_FD=""; return 1
+    fi
+    if ! flock -n "$_PLUGIN_LOCK_FD"; then
+      exec {_PLUGIN_LOCK_FD}>&-; _PLUGIN_LOCK_FD=""
+      echo "locked   another install/sync/uninstall is working on $shown right now" >&2
+      echo "         (lock: $lockfile). Try again when it has finished." >&2
+      return 1
+    fi
+    # An uninstall deletes the lock file when it removes the plugin (see
+    # plugin_unlock_remove). If that happened between our open and our flock,
+    # we hold a lock on a file nobody else can see: take the current one.
+    if [ "$lockfile" -ef "/proc/self/fd/$_PLUGIN_LOCK_FD" ]; then
+      _PLUGIN_LOCK_FILE=$lockfile
+      return 0
+    fi
     exec {_PLUGIN_LOCK_FD}>&-; _PLUGIN_LOCK_FD=""
-    echo "locked   another install/sync/uninstall is working on $shown right now" >&2
-    echo "         (lock: $lockfile). Try again when it has finished." >&2
-    return 1
-  fi
+  done
+  echo "error    the lock file $lockfile keeps being replaced; try again" >&2
+  return 1
 }
 plugin_unlock() {
   if [ -n "$_PLUGIN_LOCK_FD" ]; then exec {_PLUGIN_LOCK_FD}>&-; _PLUGIN_LOCK_FD=""; fi
+  _PLUGIN_LOCK_FILE=""
+}
+# Like plugin_unlock, but also deletes the lock file, while still holding the
+# lock. For uninstall.sh once the plugin folder is gone, so nothing of ours is
+# left in the plugins folder.
+plugin_unlock_remove() {
+  if [ -n "$_PLUGIN_LOCK_FD" ] && [ -n "$_PLUGIN_LOCK_FILE" ]; then
+    rm -f -- "$_PLUGIN_LOCK_FILE" || true
+  fi
+  plugin_unlock
 }
 
 # .git is skipped, as the validator does.

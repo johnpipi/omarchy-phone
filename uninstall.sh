@@ -192,7 +192,8 @@ else
 fi
 unlink_ours "$PHONE_LINK"
 remove_plugin "$plan"
-plugin_unlock
+# With the plugin folder gone, the lock file beside it has no further use.
+if [ -e "$PLUGIN_DST" ] || [ -L "$PLUGIN_DST" ]; then plugin_unlock; else plugin_unlock_remove; fi
 
 last=""
 [ "$plan" != self ] || last="

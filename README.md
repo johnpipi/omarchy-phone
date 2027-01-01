@@ -10,11 +10,9 @@ audio goes through its speakers and microphone.
   and Decline buttons.
 - **`phone` command:** dial, answer and hang up from the terminal.
 
-| Dial pad and favorites | Incoming call | On a call |
-|---|---|---|
-| ![Dial pad with favorites](docs/images/dial-pad.png) | ![Incoming call with Answer and Decline](docs/images/incoming-call.png) | ![On a call, with keypad tones](docs/images/on-call.png) |
-
-The icon on the bar: ![Phone icon on the bar](docs/images/bar-icon.png)
+<p align="center">
+  <img src="docs/images/screens.png" width="640" alt="The phone panel: the dial pad with favorites, an incoming call with Answer and Decline, and an active call with keypad tones">
+</p>
 
 ## Requirements
 

@@ -11,7 +11,7 @@ audio goes through its speakers and microphone.
 - **`phone` command:** dial, answer and hang up from the terminal.
 
 <p align="center">
-  <img src="docs/images/screens.png" width="640" alt="The phone panel: the dial pad with favorites, an incoming call with Answer and Decline, and an active call with keypad tones">
+  <img src="preview.png" width="640" alt="The phone panel: the dial pad with favorites, an incoming call with Answer and Decline, and an active call with keypad tones">
 </p>
 
 ## Requirements
